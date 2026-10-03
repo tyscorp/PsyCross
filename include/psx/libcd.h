@@ -206,6 +206,18 @@ extern void PsyX_CDFS_Init_Mem(const u_int* data, int size, int track /*= 0*/, i
  * whole image is already present (default). */
 extern void PsyX_CDFS_SetMemWait(void (*cb)(size_t begin_offset, size_t end_offset));
 
+/* Sources reported to the read observer. */
+#define PSYX_CDFS_READ_DATA		0	/* libcd: CdRead drains, CdSearchFile, the spooler */
+#define PSYX_CDFS_READ_XA		1	/* the XA audio pump */
+
+/* Read observer: called after every read of the image, file or memory, with
+ * the byte range [begin, end) the read covered and the source that issued
+ * it. Runs on the reading thread. NULL = no observer (default). */
+extern void PsyX_CDFS_SetReadObserver(void (*cb)(size_t begin_offset, size_t end_offset, int source));
+
+/* Sets the source the next reads are reported under; returns the previous one. */
+extern int PsyX_CDFS_SetReadSource(int source);
+
 void	StSetRing(u_int *ring_addr,u_int ring_size);
 void	StClearRing(void);
 void	StUnSetRing(void);

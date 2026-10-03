@@ -40,18 +40,43 @@ extern "C" void PsyX_CDFS_SetMemWait(void (*cb)(size_t begin_offset, size_t end_
 	g_memWaitCb = cb;
 }
 
+static void (*g_readObserverCb)(size_t begin_offset, size_t end_offset, int source) = NULL;
+static int g_readSource = PSYX_CDFS_READ_DATA;
+
+extern "C" void PsyX_CDFS_SetReadObserver(void (*cb)(size_t begin_offset, size_t end_offset, int source))
+{
+	g_readObserverCb = cb;
+}
+
+extern "C" int PsyX_CDFS_SetReadSource(int source)
+{
+	int prev = g_readSource;
+	g_readSource = source;
+	return prev;
+}
+
 size_t vfread(void* _Buffer, size_t _ElementSize, size_t _ElementCount, VFILE* _Stream)
 {
 	if (_Stream->fp)
-		return fread(_Buffer, _ElementSize, _ElementCount, _Stream->fp);
+	{
+		if (!g_readObserverCb)
+			return fread(_Buffer, _ElementSize, _ElementCount, _Stream->fp);
+
+		long begin = ftell(_Stream->fp);
+		size_t got = fread(_Buffer, _ElementSize, _ElementCount, _Stream->fp);
+		if (begin >= 0)
+			g_readObserverCb((size_t)begin, (size_t)begin + got * _ElementSize, g_readSource);
+		return got;
+	}
 
 	size_t num_to_read = _ElementSize * _ElementCount;
+	size_t at = (size_t)(_Stream->curPtr - _Stream->basePtr);
 
 	if (g_memWaitCb)
-	{
-		size_t at = (size_t)(_Stream->curPtr - _Stream->basePtr);
 		g_memWaitCb(at, at + num_to_read);
-	}
+
+	if (g_readObserverCb)
+		g_readObserverCb(at, at + num_to_read, g_readSource);
 
 	if ((_Stream->curPtr + num_to_read) - _Stream->basePtr > _Stream->size)
 	{

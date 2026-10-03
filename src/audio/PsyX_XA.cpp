@@ -39,6 +39,8 @@ size_t vfread(void* buf, size_t es, size_t ec, VFILE* s);
 int    vfseek(VFILE* s, int off, int origin);
 int    vftell(VFILE* s);
 extern "C" int g_cdSectorSize;
+extern "C" int PsyX_CDFS_SetReadSource(int source);
+static const int kReadSourceXA = 1;   /* PSYX_CDFS_READ_XA in psx/libcd.h */
 
 namespace {
 
@@ -459,6 +461,7 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
     /* Save the cd image's current cursor; we restore on the way out so
      * concurrent CdRead calls see no disturbance. */
     int saved_pos = vftell(&g_imageFile);
+    int saved_source = PsyX_CDFS_SetReadSource(kReadSourceXA);
 
     uint8_t sector[kSectorSize];
     /* Worst case stereo: 18 groups * 4 stereo pairs * 28 frames = 2016
@@ -541,6 +544,7 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
 
     /* Restore cursor. */
     vfseek(&g_imageFile, saved_pos, SEEK_SET);
+    PsyX_CDFS_SetReadSource(saved_source);
 
     /* Make sure source is playing if we have any queued data. */
     ALint queued = 0;
