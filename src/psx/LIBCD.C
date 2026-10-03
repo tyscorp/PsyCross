@@ -28,16 +28,16 @@
 typedef struct _VFILE
 {
 	FILE*		fp;
-	u_char*		basePtr;
-	u_char*		curPtr;
+	u_char*		basePtr;	// memory image; NULL when the read callback serves every read
+	size_t		pos;		// read position in a memory or callback-served image
 	size_t		size;
 } VFILE;
 
-static void (*g_memWaitCb)(size_t begin_offset, size_t end_offset) = NULL;
+static int (*g_memReadCb)(void* dest, size_t begin_offset, size_t end_offset, int source) = NULL;
 
-extern "C" void PsyX_CDFS_SetMemWait(void (*cb)(size_t begin_offset, size_t end_offset))
+extern "C" void PsyX_CDFS_SetMemRead(int (*cb)(void* dest, size_t begin_offset, size_t end_offset, int source))
 {
-	g_memWaitCb = cb;
+	g_memReadCb = cb;
 }
 
 static void (*g_readObserverCb)(size_t begin_offset, size_t end_offset, int source) = NULL;
@@ -70,24 +70,28 @@ size_t vfread(void* _Buffer, size_t _ElementSize, size_t _ElementCount, VFILE* _
 	}
 
 	size_t num_to_read = _ElementSize * _ElementCount;
-	size_t at = (size_t)(_Stream->curPtr - _Stream->basePtr);
+	size_t at = _Stream->pos;
 
-	if (g_memWaitCb)
-		g_memWaitCb(at, at + num_to_read);
+	if (at >= _Stream->size)
+		num_to_read = 0;
+	else if (num_to_read > _Stream->size - at)
+		num_to_read = _Stream->size - at;	// clamp to the end of the image
+
+	int served = g_memReadCb && g_memReadCb(_Buffer, at, at + num_to_read, g_readSource);
 
 	if (g_readObserverCb)
 		g_readObserverCb(at, at + num_to_read, g_readSource);
 
-	if ((_Stream->curPtr + num_to_read) - _Stream->basePtr > _Stream->size)
+	if (!served)
 	{
-		// subtract difference
-		num_to_read -= ((_Stream->curPtr + num_to_read) - (_Stream->basePtr + _Stream->size));
+		if (_Stream->basePtr)
+			memcpy(_Buffer, _Stream->basePtr + at, num_to_read);
+		else
+			memset(_Buffer, 0, num_to_read);
 	}
 
-	memcpy(_Buffer, _Stream->curPtr, num_to_read);
-
 	// don't forget to advance
-	_Stream->curPtr += num_to_read;
+	_Stream->pos += num_to_read;
 
 	return _ElementCount;
 }
@@ -98,11 +102,11 @@ int vfseek(VFILE* _Stream, int  _Offset, int   _Origin)
 		return fseek(_Stream->fp, _Offset, _Origin);
 
 	if (_Origin == SEEK_SET)
-		_Stream->curPtr = _Stream->basePtr + _Offset;
+		_Stream->pos = (size_t)_Offset;
 	else if (_Origin == SEEK_CUR)
-		_Stream->curPtr += _Offset;
+		_Stream->pos += _Offset;
 	else if (_Origin == SEEK_END)
-		_Stream->curPtr = _Stream->basePtr + _Stream->size + _Offset;
+		_Stream->pos = _Stream->size + _Offset;
 
 	return 0;
 }
@@ -112,7 +116,7 @@ int vftell(VFILE* _Stream)
 	if (_Stream->fp)
 		return ftell(_Stream->fp);
 
-	return _Stream->curPtr - _Stream->basePtr;
+	return (int)_Stream->pos;
 }
 
 //-------------------------------------------------------
@@ -197,7 +201,7 @@ int g_UseCDImage = 0;
 
 int PsyX_IsCDImageInit()
 {
-	return g_imageFile.fp != NULL || g_imageFile.basePtr != NULL;
+	return g_imageFile.fp != NULL || g_imageFile.basePtr != NULL || g_imageFile.size != 0;
 }
 
 void PsyX_CDFS_Init(const char* imageFileName, int track /*= 0*/, int sectorSize /*= 0*/)
@@ -220,7 +224,8 @@ void PsyX_CDFS_Init_Mem(const u_int* data, int size, int track /*= 0*/, int sect
 	strcpy(g_cdImageBinaryFileName, "_MEMORY");
 
 	g_imageFile.fp = NULL;
-	g_imageFile.basePtr = g_imageFile.curPtr = (u_char*)data;
+	g_imageFile.basePtr = (u_char*)data;
+	g_imageFile.pos = 0;
 	g_imageFile.size = size;
 
 	if (track > 0)
@@ -723,7 +728,7 @@ int OpenBinaryImageFile()
 	//if (g_UseCDImage)
 	//	return 0;
 
-	if (!g_imageFile.basePtr)
+	if (!g_imageFile.basePtr && !g_imageFile.size)
 	{
 		// open Binary
 		g_imageFile.fp = fopen(g_cdImageBinaryFileName, "rb");
@@ -760,7 +765,7 @@ int OpenBinaryImageFile()
 // use this https://gist.github.com/ceritium/139577 to detect Mode 1 or Mode 2
 int ParseCueSheet()
 {
-	if(g_imageFile.basePtr || strlen(g_cdImageBinaryFileName))
+	if(g_imageFile.basePtr || g_imageFile.size || strlen(g_cdImageBinaryFileName))
 	{
 		OpenBinaryImageFile();
 		return 1;

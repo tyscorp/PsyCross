@@ -197,14 +197,21 @@ extern "C" {
 /* Initializes CD filesystem using ISO 9660 compliant file */
 extern void PsyX_CDFS_Init(const char* imageFileName, int track /*= 0*/, int sectorSize /*= 0*/);
 
-/* Initializes CD filesystem using ISO 9660 compliant stream */
+/* Initializes CD filesystem using ISO 9660 compliant stream. data may be
+ * NULL when a read callback (PsyX_CDFS_SetMemRead) serves every read of the
+ * size-byte image. */
 extern void PsyX_CDFS_Init_Mem(const u_int* data, int size, int track /*= 0*/, int sectorSize /*= 0*/);
 
-/* Memory-image wait hook: called before every read of the memory image with
- * the byte range [begin, end) the read needs. A host that fills the image on
- * a background thread blocks here until that range is resident. NULL = the
- * whole image is already present (default). */
-extern void PsyX_CDFS_SetMemWait(void (*cb)(size_t begin_offset, size_t end_offset));
+/* Memory-image read hook: called on every read of the memory image with the
+ * destination buffer, the byte range [begin, end) the read needs (clamped to
+ * the image) and the read source (PSYX_CDFS_READ_*). Return nonzero when
+ * the callback wrote the bytes to dest itself; return 0 to have them copied
+ * from the memory image, after any wait the host needs (a host filling the
+ * image on a background thread blocks until the range is resident, or
+ * reads the range from its own file and returns 1). With no buffer and no
+ * callback serving, the bytes read as zero. NULL = the memory image serves
+ * every read (default). */
+extern void PsyX_CDFS_SetMemRead(int (*cb)(void* dest, size_t begin_offset, size_t end_offset, int source));
 
 /* Sources reported to the read observer. */
 #define PSYX_CDFS_READ_DATA		0	/* libcd: CdRead drains, CdSearchFile, the spooler */

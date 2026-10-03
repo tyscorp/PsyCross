@@ -31,13 +31,14 @@
 typedef struct _VFILE {
     FILE*           fp;
     unsigned char*  basePtr;
-    unsigned char*  curPtr;
+    size_t          pos;
     size_t          size;
 } VFILE;
 extern VFILE g_imageFile;
 size_t vfread(void* buf, size_t es, size_t ec, VFILE* s);
 int    vfseek(VFILE* s, int off, int origin);
 int    vftell(VFILE* s);
+int    PsyX_IsCDImageInit();
 extern "C" int g_cdSectorSize;
 extern "C" int PsyX_CDFS_SetReadSource(int source);
 static const int kReadSourceXA = 1;   /* PSYX_CDFS_READ_XA in psx/libcd.h */
@@ -453,7 +454,7 @@ extern "C" void PsyX_XA_ForceGain(float linear_gain)
 extern "C" void PsyX_XA_Pump(int maxSectors)
 {
     if (!g_xa.initialized || !g_xa.active) return;
-    if (g_imageFile.fp == NULL && g_imageFile.basePtr == NULL) return;
+    if (!PsyX_IsCDImageInit()) return;
     if (maxSectors <= 0) maxSectors = kPumpBatch;
 
     reclaim_processed_buffers();
