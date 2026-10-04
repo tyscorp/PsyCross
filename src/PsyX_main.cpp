@@ -1146,12 +1146,15 @@ void PsyX_Shutdown()
 	}
 	SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 
-	// Tear down audio before SDL_Quit so OpenAL's PulseAudio backend gets a
-	// clean pa_stream_disconnect / pa_context_disconnect. Without this the
-	// process exits with the device still open; libopenal's atexit handler
-	// only logs ("AL lib: (EE) alc_cleanup: 1 device not closed") and the
-	// WSLg PulseAudio server leaks shm-pool registrations across launches,
-	// eventually returning AL_OUT_OF_MEMORY to fresh alcOpenDevice calls.
+	// Tear down audio before SDL_Quit so the OpenAL device closes while its
+	// backend is live: the PulseAudio backend then sends
+	// pa_stream_disconnect / pa_context_disconnect. Without this the process
+	// exits with the device open and libopenal's atexit handler only logs
+	// "AL lib: (EE) alc_cleanup: 1 device not closed". A failed
+	// alcOpenDevice that reports ALC_OUT_OF_MEMORY is not an exhausted
+	// allocation: OpenAL Soft tries its backends in order, and when the
+	// PulseAudio backend cannot connect to its server the ALSA backend is
+	// tried next, which sets that code when it cannot open a card.
 	PsyX_XA_Shutdown();
 	PsyX_SPUAL_ShutdownSound();
 
