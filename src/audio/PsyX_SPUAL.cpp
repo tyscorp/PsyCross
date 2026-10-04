@@ -403,12 +403,17 @@ typedef struct
 	int16_t  adsr_volume;  // current envelope output [-32768..32767]
 	PsyX_SPUEnvelope env;
 
-	// One-shot ADPCM auto-key-off (mirrors hardware: loop_end+!loop_repeat
-	// in any block forces voice to Off). At KeyOn we walk SPU memory from
-	// attr.addr until the first loop_end block and compute duration in
-	// output samples scaled by pitch. Looping samples (loop_end+
-	// loop_repeat) leave one_shot_samples_remaining == -1.
-	int32_t one_shot_samples_remaining; // -1 = looping / no auto-off
+	// One-shot ADPCM auto-key-off (hardware: the head leaving a block with
+	// loop_end and no loop_repeat forces the voice Off). The decoder sample,
+	// counted from key-on, at which the head leaves that END block: every
+	// block is 28 decoder samples, so this is a multiple of 28, and the
+	// voice ends on the output sample whose step carries consumed_dec_fp to
+	// it. Independent of the pitch, which only sets the step. -1 when the
+	// head reaches no such block (the sample loops).
+	int32_t one_shot_end_dec;
+	// 1 between a key-on write and the next output sample: the SPU applies
+	// KON once per sample, after mixing the sample in progress.
+	int key_on_pending;
 
 	// Sample override (host replacement PCM) bookkeeping — audible-only
 	// state, never snapshotted: whether the last key-on played an
@@ -480,18 +485,17 @@ static void SPUAL_Voice_EnvKeyOff(SPUALVoice* v)
 	SPUAL_Voice_EnvPush(v);
 }
 
-// Walk ADPCM blocks from `start_addr` (in SPU RAM, byte offset) until
-// the first block with loop_end set. Compute duration in *output*
-// samples (post-pitch). Returns -1 if the loop_end block also has
-// loop_repeat (sound is looping; no auto-off) or if pitch is zero
-// (paused; treat as looping).
-static int32_t SPUAL_ScanOneShotSamples(uint32_t start_addr, uint16_t pitch)
+/** @brief Decoder samples from `start_addr` to the end of the first block with loop_end set, -1 when that block also has loop_repeat or none is found.
+ *
+ * Walks 16-byte ADPCM blocks (28 decoder samples each) of SPU RAM from the
+ * byte offset `start_addr`.
+ * @param start_addr Byte offset of the first block in SPU RAM.
+ * @return Block count to and including the END block, times 28; or -1. */
+static int32_t SPUAL_ScanOneShotEnd(uint32_t start_addr)
 {
 	const int BLOCK_SIZE = 16;
 	const int SAMPLES_PER_BLOCK = 28;
 	const int MAX_BLOCKS = SPU_MEMSIZE / BLOCK_SIZE;
-	if (pitch == 0)
-		return -1;
 	uint32_t addr = start_addr;
 	int blocks = 0;
 	for (int i = 0; i < MAX_BLOCKS; i++)
@@ -503,12 +507,7 @@ static int32_t SPUAL_ScanOneShotSamples(uint32_t start_addr, uint16_t pitch)
 		{
 			if (flags & 0x02) // loop_repeat → infinite
 				return -1;
-			// One-shot end. Total decoder samples = blocks * 28; output
-			// samples = decoder * 4096 / pitch.
-			uint64_t decoder_samples = (uint64_t)blocks * SAMPLES_PER_BLOCK;
-			uint64_t out_samples = (decoder_samples * 4096ULL) / (uint64_t)pitch;
-			if (out_samples > 0x7FFFFFFFULL) out_samples = 0x7FFFFFFFULL;
-			return (int32_t)out_samples;
+			return blocks * SAMPLES_PER_BLOCK;
 		}
 		addr += BLOCK_SIZE;
 	}
@@ -570,14 +569,30 @@ static void SPUAL_Voice_SetWindow(SPUALVoice* v)
 	v->decode_hi = hi;
 }
 
+/** @brief Apply a latched key-on: restart the envelope in attack from 0 and the head at the start address.
+ *
+ * Runs at the first output-sample boundary after the key-on write (psx-spx,
+ * SPU Voice Flags: KON starts the ADSR from 0 and the voice at its start
+ * address; the SPU samples the register once per 44.1 kHz sample, so a
+ * write takes effect after the sample being mixed). The END the head will
+ * reach is read from SPU RAM as it is at that boundary.
+ * @param v The voice. */
 static void SPUAL_Voice_KeyOn(SPUALVoice* v)
 {
+	v->key_on_pending = 0;
 	SPUAL_Voice_EnvKeyOn(v);
-	v->one_shot_samples_remaining =
-		SPUAL_ScanOneShotSamples(v->attr.addr, v->attr.pitch);
+	v->one_shot_end_dec = SPUAL_ScanOneShotEnd(v->attr.addr);
 	v->consumed_dec_fp = 0;
-	v->override_active = 0;
 	SPUAL_Voice_SetWindow(v);
+}
+
+/** @brief Report whether a one-shot voice's head has left its END block: the decoder position reached one_shot_end_dec at a nonzero pitch.
+ * @param v The voice.
+ * @return 1 when the END block is behind the head, else 0. */
+static int SPUAL_Voice_EndReached(const SPUALVoice* v)
+{
+	return v->one_shot_end_dec >= 0 && v->attr.pitch != 0 &&
+	       v->consumed_dec_fp >= (int64_t)v->one_shot_end_dec * 4096;
 }
 
 /* Replay the head from key-on over SPU RAM as it is now, following the
@@ -644,14 +659,16 @@ static int SPUAL_Voice_Head(const SPUALVoice* v, uint32_t* block_addr, uint32_t*
 	return 1;
 }
 
-/* Re-derive the one-shot countdown from the head: walk on to the END the
- * head will reach next. No REPEAT bit gives the remaining output samples
- * at the current pitch, a REPEAT bit gives -1 (the voice loops). A write
- * ahead of the head changes where the voice ends; a write behind it is
- * met on the next pass. */
+/** @brief Re-derive the decoder position of the END the head reaches next, by walking SPU RAM on from the head's block.
+ *
+ * An END without REPEAT sets one_shot_end_dec to the decoder sample at
+ * which the head leaves it (block starts are multiples of 28 decoder
+ * samples from key-on); a REPEAT bit sets -1 (the voice loops). A write
+ * ahead of the head changes where the voice ends; a write behind it is met
+ * on the next pass. The pitch does not enter: it sets the step only.
+ * @param v The voice. */
 static void SPUAL_Voice_RescanFromHead(SPUALVoice* v)
 {
-	const uint32_t pitch = v->attr.pitch;
 	uint32_t addr, in_block;
 	int head = SPUAL_Voice_Head(v, &addr, &in_block, NULL);
 	if (head < 0)
@@ -660,7 +677,7 @@ static void SPUAL_Voice_RescanFromHead(SPUALVoice* v)
 	{
 		/* The new content ends the sample at a block the head has passed:
 		 * the hardware voice is off. The next envelope sample keys it off. */
-		v->one_shot_samples_remaining = 1;
+		v->one_shot_end_dec = 0;
 		return;
 	}
 	const int64_t MAX_STEPS = SPU_REALMEMSIZE / 16;
@@ -671,7 +688,7 @@ static void SPUAL_Voice_RescanFromHead(SPUALVoice* v)
 	{
 		if (a + 16 > SPU_REALMEMSIZE || steps++ > MAX_STEPS)
 		{
-			v->one_shot_samples_remaining = -1;
+			v->one_shot_end_dec = -1;
 			return;
 		}
 		uint8_t flags = s_SpuMemory.samplemem[a + 1];
@@ -680,21 +697,15 @@ static void SPUAL_Voice_RescanFromHead(SPUALVoice* v)
 		{
 			if (flags & 0x02)
 			{
-				v->one_shot_samples_remaining = -1;
+				v->one_shot_end_dec = -1;
 				return;
 			}
 			break;
 		}
 		a += 16;
 	}
-	if (pitch == 0)
-	{
-		v->one_shot_samples_remaining = -1; /* the head holds; the END is never reached */
-		return;
-	}
-	uint64_t out = ((ahead - in_block) * 4096ULL) / pitch;
-	if (out > 0x7FFFFFFFULL) out = 0x7FFFFFFFULL;
-	v->one_shot_samples_remaining = out > 0 ? (int32_t)out : 1;
+	const uint64_t end = (uint64_t)(v->consumed_dec_fp / 4096) - in_block + ahead;
+	v->one_shot_end_dec = end > 0x7FFFFFFFULL ? -1 : (int32_t)end;
 }
 
 ALCdevice*	g_ALCdevice = NULL;
@@ -1797,11 +1808,9 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 			voice->attr.volume.right = psxAttrib->volume.right;
 		if (psxAttrib->mask & SPU_VOICE_PITCH)
 		{
+			/* The step changes from the head's current position, fraction
+			 * kept; the END stays where it is in decoder samples. */
 			voice->attr.pitch = psxAttrib->pitch;
-			/* The countdown is output samples at the pitch in force: a
-			 * new pitch on a running voice moves the END in time. */
-			if (voice->adsr_phase != PSYX_SPU_ENV_OFF)
-				SPUAL_Voice_RescanFromHead(voice);
 		}
 
 		if (alSource == AL_NONE)
@@ -1877,10 +1886,15 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 		if (on_off)
 		{
 			voice->keyed_on = 1;
-			SPUAL_Voice_KeyOn(voice);
+			voice->key_on_pending = 1;
+			voice->override_active = 0;
 		}
 		else
 		{
+			/* A key-off written behind a pending key-on follows it, as when
+			 * the key-on applied at its write. */
+			if (voice->key_on_pending)
+				SPUAL_Voice_KeyOn(voice);
 			voice->keyed_on = 0;
 			SPUAL_Voice_EnvKeyOff(voice);
 		}
@@ -1903,7 +1917,7 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 			 * one-shot counter reached zero) is the game tidying up a
 			 * finished voice: a longer replacement keeps ringing on an
 			 * orphan. Key-off with samples remaining is a deliberate stop. */
-			if (voice->override_rings_out && voice->one_shot_samples_remaining == 0)
+			if (voice->override_rings_out && SPUAL_Voice_EndReached(voice))
 				SPUAL_OrphanVoice(voice);
 			else
 				alSourceStop(alSource);
@@ -1923,6 +1937,8 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 //   SPU_ON_ENV_OFF = 3  key-on,  env-off  (= SPU_RESET; finished while keyed)
 static int SPUAL_VoiceKeyStatus(const SPUALVoice* v)
 {
+	if (v->key_on_pending)
+		return SPU_ON;
 	const uint8_t phase = v->adsr_phase;
 	if (phase == PSYX_SPU_ENV_OFF)
 		return v->keyed_on ? SPU_ON_ENV_OFF : SPU_OFF;
@@ -1971,6 +1987,30 @@ extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
 	return envx;
 }
 
+/** @brief Advance a running voice by one output sample: the head by the pitch, then the envelope, or Off with ENVX 0 when the head leaves its END block.
+ *
+ * psx-spx, SPU ADPCM Sample Rate and Voice Flags: each sample adds the
+ * pitch to the voice's 4.12 counter; the head leaving a block flagged
+ * loop_end without loop_repeat sets the voice to Off with envelope level
+ * 0000h.
+ * @param v The voice; its phase is not Off. */
+static void SPUAL_Voice_Step(SPUALVoice* v)
+{
+	v->consumed_dec_fp += v->attr.pitch;
+	if (SPUAL_Voice_EndReached(v))
+	{
+		v->adsr_phase = PSYX_SPU_ENV_OFF;
+		v->adsr_volume = 0;
+		return;
+	}
+	SPUAL_Voice_EnvTick(v);
+}
+
+/** @brief Advance every voice's envelope and head by `samples` output samples, applying a pending key-on after the first.
+ *
+ * Also renders the same number of mixed frames into the loopback capture
+ * when one is active.
+ * @param samples Output samples (44.1 kHz) to run. */
 void PsyX_SPUAL_TickEnvelope(int samples)
 {
 	if (samples <= 0) return;
@@ -1978,26 +2018,13 @@ void PsyX_SPUAL_TickEnvelope(int samples)
 	for (int i = 0; i < s_spuVoiceCount; i++)
 	{
 		SPUALVoice* v = &g_SpuVoices[i];
-		if (v->adsr_phase == PSYX_SPU_ENV_OFF)
-			continue;
 		for (int s = 0; s < samples; s++)
 		{
-			v->consumed_dec_fp += v->attr.pitch;
-			// One-shot ADPCM auto-key-off: when output-sample countdown
-			// hits zero, force voice to Off (mirrors PSX SPU behavior on
-			// loop_end+!loop_repeat block).
-			if (v->one_shot_samples_remaining > 0 && v->attr.pitch != 0)
-			{
-				v->one_shot_samples_remaining--;
-				if (v->one_shot_samples_remaining == 0)
-				{
-					v->adsr_phase = PSYX_SPU_ENV_OFF;
-					v->adsr_volume = 0;
-					break;
-				}
-			}
-			SPUAL_Voice_EnvTick(v);
-			if (v->adsr_phase == PSYX_SPU_ENV_OFF)
+			if (v->adsr_phase != PSYX_SPU_ENV_OFF)
+				SPUAL_Voice_Step(v);
+			if (v->key_on_pending)
+				SPUAL_Voice_KeyOn(v);
+			else if (v->adsr_phase == PSYX_SPU_ENV_OFF)
 				break;
 		}
 	}
@@ -2182,10 +2209,11 @@ typedef struct
 	uint16_t adsr1;
 	uint16_t adsr2;
 	uint8_t  adsr_phase;
-	uint8_t  pad_[3];
+	uint8_t  key_on_pending;
+	uint8_t  pad_[2];
 	int16_t  adsr_volume;
 	PsyX_SPUEnvelope env;
-	int32_t  one_shot_samples_remaining;
+	int32_t  one_shot_end_dec;
 	int64_t  consumed_dec_fp;
 } SPUALVoiceState;
 
@@ -2224,7 +2252,8 @@ extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
 		o->adsr_phase  = v->adsr_phase;
 		o->adsr_volume = v->adsr_volume;
 		o->env = v->env;
-		o->one_shot_samples_remaining = v->one_shot_samples_remaining;
+		o->one_shot_end_dec = v->one_shot_end_dec;
+		o->key_on_pending = (uint8_t)v->key_on_pending;
 		o->consumed_dec_fp = v->consumed_dec_fp;
 	}
 	SDL_UnlockMutex(g_SpuMutex);
@@ -2252,7 +2281,8 @@ extern "C" int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
 		v->adsr_phase  = o->adsr_phase;
 		v->adsr_volume = o->adsr_volume;
 		v->env = o->env;
-		v->one_shot_samples_remaining = o->one_shot_samples_remaining;
+		v->one_shot_end_dec = o->one_shot_end_dec;
+		v->key_on_pending = (int)o->key_on_pending;
 		v->consumed_dec_fp = o->consumed_dec_fp;
 		SPUAL_Voice_SetWindow(v);
 		/* The audible half: the source is playing pre-restore content (or
