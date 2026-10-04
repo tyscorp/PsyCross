@@ -1954,6 +1954,23 @@ void PsyX_SPUAL_GetAllKeysStatus(char* status)
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
+// Envelope level (the voice's ENVX register) of voice `voice`, with its
+// software key flag (set by SetKey on, cleared by SetKey off) in
+// *keyed_on. libspu's key status is computed from these two. 0 with
+// *keyed_on 0 for a voice index out of range.
+extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
+{
+	*keyed_on = 0;
+	if (voice < 0 || voice >= s_spuVoiceCount)
+		return 0;
+	SDL_LockMutex(g_SpuMutex);
+	const SPUALVoice* v = &g_SpuVoices[voice];
+	*keyed_on = v->keyed_on ? 1 : 0;
+	const int envx = v->adsr_volume;
+	SDL_UnlockMutex(g_SpuMutex);
+	return envx;
+}
+
 void PsyX_SPUAL_TickEnvelope(int samples)
 {
 	if (samples <= 0) return;
