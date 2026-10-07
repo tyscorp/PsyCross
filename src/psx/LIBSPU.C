@@ -190,7 +190,7 @@ int SpuClearReverbWorkArea(int mode)
 
 void SpuSetCommonAttr(SpuCommonAttr* attr)
 {
-	PSYX_UNIMPLEMENTED();
+	PsyX_SPUAL_SetCommonAttr(attr);
 }
 
 int SpuInitMalloc(int num, char* top)

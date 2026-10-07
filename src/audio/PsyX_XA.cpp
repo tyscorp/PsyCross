@@ -1,24 +1,26 @@
-/* XA-ADPCM streaming source.
+/* XA-ADPCM streaming into the SPU's CD audio input.
  *
- * Spyro 1's music is XA-ADPCM (file=1, chan=track%8, real-time mode).
- * The PS1 hardware would auto-decode matching Mode 2 Form 2 sectors;
- * PsyCross has no equivalent path (its "XA" branch in CdSync just
- * advances a fake sector counter and discards bytes). This file
- * provides the missing decode + an OpenAL streaming source.
+ * Spyro's music is XA-ADPCM (file=1, chan=track%8, real-time mode). The
+ * PS1 CD decoder decodes matching Mode 2 Form 2 audio sectors and hands
+ * the PCM, interpolated to 44.1 kHz, to the SPU's CD input; PsyCross has no
+ * equivalent path (its "XA" branch in CdSync advances a sector counter and
+ * discards bytes). This file provides the decode and the hand-over.
  *
- * Pump model: caller (typically psyq_CdSync) invokes PsyX_XA_Pump()
- * once per frame; we read N sectors from g_imageFile starting at the
- * current playhead, decode matching audio sectors, and queue PCM into
- * a small ring of OpenAL buffers. Sectors that don't match the filter
- * (or aren't audio at all) just advance the playhead.
+ * Pump model: the caller (typically psyq_CdSync) invokes PsyX_XA_Pump();
+ * it reads sectors from g_imageFile at the playhead, decodes matching audio
+ * sectors and pushes their 44.1 kHz frames into the SPU's CD input
+ * (PsyX_SPUAL_CDInputPush), which holds six sectors. The SPU consumes one
+ * frame per output sample, so the playhead advances as the SPU renders.
+ * Sectors that don't match the filter (or aren't audio) only advance the
+ * playhead. The CD input is a stream: a pump made while the SPU speculates
+ * fills it early with the same frames, and a discarded speculation rewinds
+ * only its read side.
  */
 
 #include "PsyX_XA.h"
 #include "../PsyX_main.h"
 
-#include <AL/al.h>
-#include <AL/alc.h>
-#include <AL/alext.h>   /* AL_DIRECT_CHANNELS_SOFT */
+#include "PsyX_SPUAL.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,8 +48,10 @@ static const int kReadSourceXA = 1;   /* PSYX_CDFS_READ_XA in psx/libcd.h */
 namespace {
 
 constexpr int kSectorSize    = 2352;
-constexpr int kRingBuffers   = 6;
 constexpr int kPumpBatch     = 8;     /* sectors per pump call default */
+/* 44.1 kHz frames one sector yields at most: 18 groups x 8 blocks x 28
+ * samples, mono at 18900 Hz doubled to 37800 Hz, times 7/6, plus slack. */
+constexpr int kSectorFramesMax = 4032 * 2 * 7 / 6 + 16;
 
 /* XA-ADPCM filter coefficients, scaled by 64. */
 const int kFilterK0[5] = { 0,   60,  115,  98, 122 };
@@ -56,9 +60,6 @@ const int kFilterK1[5] = { 0,    0,  -52, -55, -60 };
 struct XAState {
     bool     initialized = false;
     bool     active      = false;
-    ALuint   source      = 0;
-    ALuint   buffers[kRingBuffers] = {};
-    bool     buf_in_use[kRingBuffers] = {};
 
     int      playhead    = 0;     /* absolute LBA */
     int      filter_file = -1;
@@ -303,89 +304,18 @@ int decode_xa_sector(const uint8_t* sec_user_data,
     return out_idx;
 }
 
-/* Reclaim any OpenAL buffers that the source has finished playing. */
-void reclaim_processed_buffers()
-{
-    if (g_xa.source == 0) return;
-    ALint processed = 0;
-    alGetSourcei(g_xa.source, AL_BUFFERS_PROCESSED, &processed);
-    while (processed-- > 0) {
-        ALuint b = 0;
-        alSourceUnqueueBuffers(g_xa.source, 1, &b);
-        for (int i = 0; i < kRingBuffers; ++i) {
-            if (g_xa.buffers[i] == b) { g_xa.buf_in_use[i] = false; break; }
-        }
-    }
-}
-
-int find_free_buffer()
-{
-    for (int i = 0; i < kRingBuffers; ++i) {
-        if (!g_xa.buf_in_use[i]) return i;
-    }
-    return -1;
-}
-
 } // namespace
 
-/* Pick an OpenAL resampler by name rather than by enum index: the index list
- * has gained entries across openal-soft releases, so a hardcoded number
- * silently means something else against a different runtime. Preference runs
- * best-first and falls back to whatever the device defaults to. */
-static void PsyX_XA_SelectResampler(ALuint source)
+/** @brief Apply the XA gain (the forced gain while one is set) to the SPU's CD input. */
+static void PsyX_XA_ApplyGain(void)
 {
-#ifdef AL_SOFT_source_resampler
-    if (!alIsExtensionPresent("AL_SOFT_source_resampler"))
-        return;
-    static const char* kPreferred[] = {
-        "23rd order Sinc",   /* bsinc24 - band-limited, scales with ratio */
-        "11th order Sinc",   /* bsinc12 */
-        "4-point Gaussian",
-    };
-    /* Resolved at runtime: the loader's headers do not always declare it even
-     * when the driver exports it. */
-    typedef const ALchar* (AL_APIENTRY *LPALGETSTRINGISOFT)(ALenum, ALsizei);
-    LPALGETSTRINGISOFT p_alGetStringiSOFT =
-        (LPALGETSTRINGISOFT)alGetProcAddress("alGetStringiSOFT");
-    if (!p_alGetStringiSOFT)
-        return;
-    const ALint count = alGetInteger(AL_NUM_RESAMPLERS_SOFT);
-    for (size_t p = 0; p < sizeof(kPreferred) / sizeof(kPreferred[0]); p++) {
-        for (ALint i = 0; i < count; i++) {
-            const ALchar* name = p_alGetStringiSOFT(AL_RESAMPLER_NAME_SOFT, i);
-            if (name && strcmp(name, kPreferred[p]) == 0) {
-                alSourcei(source, AL_SOURCE_RESAMPLER_SOFT, i);
-                eprintinfo("XA: resampler '%s' (index %d)\n", name, (int)i);
-                return;
-            }
-        }
-    }
-#else
-    (void)source;
-#endif
+    PsyX_SPUAL_CDInputSetGain(g_xa.forced_gain >= 0.0f ? g_xa.forced_gain : g_xa.gain);
 }
 
 extern "C" void PsyX_XA_Init(void)
 {
     if (g_xa.initialized) return;
-    alGenSources(1, &g_xa.source);
-    alGenBuffers(kRingBuffers, g_xa.buffers);
-    alSourcei(g_xa.source, AL_SOURCE_RELATIVE, AL_TRUE);
-    /* XA is a finished stereo mix, not a positioned sound: route its channels
-     * straight to the matching output channels. Left to the normal path it is
-     * treated as a stereo source to be spatialised, which on a device whose
-     * driver auto-enables HRTF convolves the music with head-related filters.
-     * Measured broadband level effect on a plain stereo device: none. */
-    if (alIsExtensionPresent("AL_SOFT_direct_channels"))
-        alSourcei(g_xa.source, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
-    /* XA sectors decode at 37800 Hz and OpenAL resamples them to the device
-     * rate. The default resampler does not band-limit for the ratio, which
-     * both rolls off content below the source's 18.9 kHz Nyquist and mirrors
-     * energy back above it. */
-    PsyX_XA_SelectResampler(g_xa.source);
-    alSourcef(g_xa.source, AL_GAIN,
-              g_xa.forced_gain >= 0.0f ? g_xa.forced_gain : g_xa.gain);
-    alSourcef(g_xa.source, AL_PITCH, 1.0f);
+    PsyX_XA_ApplyGain();
     g_xa.initialized = true;
 }
 
@@ -393,10 +323,6 @@ extern "C" void PsyX_XA_Shutdown(void)
 {
     if (!g_xa.initialized) return;
     PsyX_XA_Stop();
-    alDeleteSources(1, &g_xa.source);
-    alDeleteBuffers(kRingBuffers, g_xa.buffers);
-    g_xa.source = 0;
-    memset(g_xa.buffers, 0, sizeof(g_xa.buffers));
     g_xa.initialized = false;
 }
 
@@ -418,16 +344,7 @@ extern "C" void PsyX_XA_Stop(void)
 {
     if (!g_xa.initialized) return;
     g_xa.active = false;
-    if (g_xa.source) {
-        alSourceStop(g_xa.source);
-        ALint queued = 0;
-        alGetSourcei(g_xa.source, AL_BUFFERS_QUEUED, &queued);
-        while (queued-- > 0) {
-            ALuint b = 0;
-            alSourceUnqueueBuffers(g_xa.source, 1, &b);
-        }
-    }
-    for (int i = 0; i < kRingBuffers; ++i) g_xa.buf_in_use[i] = false;
+    PsyX_SPUAL_CDInputClear();
 }
 
 extern "C" int PsyX_XA_IsActive(void) { return g_xa.active ? 1 : 0; }
@@ -436,18 +353,13 @@ extern "C" int PsyX_XA_GetCurrentSector(void) { return g_xa.active ? g_xa.playhe
 extern "C" void PsyX_XA_SetVolume(float linear_gain)
 {
     g_xa.gain = linear_gain;
-    if (g_xa.source && g_xa.forced_gain < 0.0f) {
-        alSourcef(g_xa.source, AL_GAIN, linear_gain);
-    }
+    PsyX_XA_ApplyGain();
 }
 
 extern "C" void PsyX_XA_ForceGain(float linear_gain)
 {
     g_xa.forced_gain = linear_gain;
-    if (g_xa.source) {
-        float g = (linear_gain >= 0.0f) ? linear_gain : g_xa.gain;
-        alSourcef(g_xa.source, AL_GAIN, g);
-    }
+    PsyX_XA_ApplyGain();
 }
 
 
@@ -457,24 +369,18 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
     if (!PsyX_IsCDImageInit()) return;
     if (maxSectors <= 0) maxSectors = kPumpBatch;
 
-    reclaim_processed_buffers();
-
     /* Save the cd image's current cursor; we restore on the way out so
      * concurrent CdRead calls see no disturbance. */
     int saved_pos = vftell(&g_imageFile);
     int saved_source = PsyX_CDFS_SetReadSource(kReadSourceXA);
 
     uint8_t sector[kSectorSize];
-    /* Worst case stereo: 18 groups * 4 stereo pairs * 28 frames = 2016
-     * stereo frames = 4032 int16. Round up. */
-    int16_t pcm_accum[8192 * 2];
-    int pcm_used = 0;
-    int sample_rate = g_xa.sample_rate;
-    int channels    = g_xa.channels;
+    /* Worst case: 18 groups * 8 blocks * 28 samples = 4032 int16. */
+    int16_t pcm[4032 * 2];
+    static int16_t zz_out[kSectorFramesMax * 2];
 
     for (int n = 0; n < maxSectors; ++n) {
-        int free_slot = find_free_buffer();
-        if (free_slot < 0) break;     /* ring full — wait for next pump */
+        if (PsyX_SPUAL_CDInputSpace() < kSectorFramesMax) break;  /* input full */
 
         if (vfseek(&g_imageFile, g_xa.playhead * kSectorSize, SEEK_SET) != 0)
             break;
@@ -499,60 +405,33 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
         bool stereo  = (sub_coding & 0x03) == 1;
         bool half_sr = (sub_coding & 0x0C) == 0x04;
         bool bits8   = (sub_coding & 0x30) == 0x10;
-        sample_rate  = half_sr ? 18900 : 37800;
-        channels     = stereo  ? 2 : 1;
-
+        int channels = stereo ? 2 : 1;
 
         if (bits8) {
             /* Not encountered in Spyro to date; skip until we have a sample. */
             continue;
         }
 
-        /* Decode into accum, flush to a single AL buffer per pump if
-         * we already accumulated for a different format — keeps things
-         * simple for Spyro (one format per track). */
-        int n_samples = decode_xa_sector(user, sub_coding, stereo,
-                                          pcm_accum + pcm_used);
-        pcm_used += n_samples;
+        int n_samples = decode_xa_sector(user, sub_coding, stereo, pcm);
+        int frames = n_samples / channels;
 
-        /* Flush every sector to keep latency low and avoid mixing rates
-         * across sample-rate changes (rare). */
-        ALenum fmt = (channels == 2) ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16;
-        ALuint b = g_xa.buffers[free_slot];
-
-        /* 37800 Hz is resampled here with the CD decoder's own filter and
-         * queued at 44100 so the backend has no conversion left to do. The
-         * half-rate 18900 Hz case has a different (and per psx-spx less
-         * settled) response and is left to the backend; Spyro has not been
-         * observed to use it. */
-        if (sample_rate == 37800) {
-            /* 7 out per 6 in, plus a frame of slack. */
-            static int16_t zz_out[8192 * 2 * 7 / 6 + 16];
-            int zz_used = 0;
-            for (int f = 0; f + channels <= pcm_used; f += channels)
-                zz_used += zigzag_push(pcm_accum + f, channels, zz_out + zz_used);
-            alBufferData(b, fmt, zz_out, zz_used * sizeof(int16_t), 44100);
-        } else {
-            alBufferData(b, fmt, pcm_accum, pcm_used * sizeof(int16_t), sample_rate);
+        /* 37800 Hz goes through the CD decoder's zigzag interpolation to
+         * 44100 Hz. An 18900 Hz sector repeats each input frame to 37800 Hz
+         * first; psx-spx does not settle the half-rate response, and Spyro
+         * has not been observed to use it. */
+        int zz_used = 0;
+        for (int f = 0; f < frames; ++f) {
+            int reps = half_sr ? 2 : 1;
+            for (int r = 0; r < reps; ++r)
+                zz_used += zigzag_push(pcm + f * channels, channels, zz_out + zz_used);
         }
-        alSourceQueueBuffers(g_xa.source, 1, &b);
-        g_xa.buf_in_use[free_slot] = true;
-        pcm_used = 0;
+        PsyX_SPUAL_CDInputPush(zz_out, zz_used / channels, channels);
 
-        g_xa.sample_rate = sample_rate;
+        g_xa.sample_rate = half_sr ? 18900 : 37800;
         g_xa.channels    = channels;
     }
 
     /* Restore cursor. */
     vfseek(&g_imageFile, saved_pos, SEEK_SET);
     PsyX_CDFS_SetReadSource(saved_source);
-
-    /* Make sure source is playing if we have any queued data. */
-    ALint queued = 0;
-    alGetSourcei(g_xa.source, AL_BUFFERS_QUEUED, &queued);
-    if (queued > 0) {
-        ALint state = 0;
-        alGetSourcei(g_xa.source, AL_SOURCE_STATE, &state);
-        if (state != AL_PLAYING) alSourcePlay(g_xa.source);
-    }
 }

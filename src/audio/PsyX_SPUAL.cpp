@@ -4,6 +4,7 @@
 #include "psx/libetc.h"
 #include "psx/libmath.h"
 #include "PsyX_SPUAL.h"
+#include "PsyX_SPUFeed.h"
 #include "PsyX_XA.h"
 
 #include <stdlib.h>
@@ -13,11 +14,16 @@
 #include <AL/alc.h>
 #include <AL/alext.h>
 
-#ifndef __EMSCRIPTEN__
-#include <AL/efx.h>
-#endif
-
-// TODO: implement XA, implement ADSR
+/* Software SPU. The 24 voices, the envelope generators, the volume sweeps,
+ * the noise generator, pitch modulation, the reverb unit and the CD audio
+ * input are run per 44.1 kHz output sample from SPU RAM, in the order and
+ * arithmetic psx-spx ("Sound Processing Unit (SPU)") gives. One clock
+ * drives everything: the host calls PsyX_SPUAL_TickEnvelope with the
+ * output samples its guest time has advanced by, and each sample both
+ * advances the state the guest reads back (ENVX, the voice head) and
+ * produces one stereo frame of the mix. The frames go to the device feed
+ * (PsyX_SPUFeed), to the capture ring a recorder drains, or, while the host
+ * speculates, to a buffer it commits or discards. */
 
 static const char* getALCErrorString(int err)
 {
@@ -40,29 +46,9 @@ static const char* getALCErrorString(int err)
 	}
 }
 
-static const char* getALErrorString(int err)
-{
-	switch (err)
-	{
-	case AL_NO_ERROR:
-		return "AL_NO_ERROR";
-	case AL_INVALID_NAME:
-		return "AL_INVALID_NAME";
-	case AL_INVALID_ENUM:
-		return "AL_INVALID_ENUM";
-	case AL_INVALID_VALUE:
-		return "AL_INVALID_VALUE";
-	case AL_INVALID_OPERATION:
-		return "AL_INVALID_OPERATION";
-	case AL_OUT_OF_MEMORY:
-		return "AL_OUT_OF_MEMORY";
-	default:
-		return "AL_UNKNOWN";
-	}
-}
-
 #define SPU_REALMEMSIZE			(512 * 1024)
 #define SPU_MEMSIZE				(2048*1024)		// SPU_REALMEMSIZE
+#define SPU_ADDR_MASK			(SPU_REALMEMSIZE - 1)
 
 typedef struct
 {
@@ -388,54 +374,64 @@ static inline int16_t PsyX_SPUSweep_Level(const PsyX_SPUSweep* s)
 
 typedef struct
 {
-	SpuVoiceAttr attr;	// .voice is Id of this channel
+	SpuVoiceAttr attr;	// .voice is Id of this channel; attr.loop_addr is the LSAX register
 
-	ALuint alBuffer;
-	ALuint alSource;
-	ushort sampledirty;
-	ushort reverb;
+	ushort reverb;      // EON bit: the voice also feeds the reverb input
 	int keyed_on;       // 1 once SetKey(SPU_ON,...) fired; cleared by SetKey(SPU_OFF,...)
 
-	// ADSR envelope state (deterministic, OpenAL-independent).
+	// ADSR envelope (ENVX).
 	uint16_t  adsr1;        // ADSR register words as PSYQ packs them
 	uint16_t  adsr2;
 	uint8_t   adsr_phase;   // PsyX_SPUEnvPhase
-	int16_t  adsr_volume;  // current envelope output [-32768..32767]
+	int16_t  adsr_volume;  // current envelope output, ENVX
 	PsyX_SPUEnvelope env;
 
-	// One-shot ADPCM auto-key-off (hardware: the head leaving a block with
-	// loop_end and no loop_repeat forces the voice Off). The decoder sample,
-	// counted from key-on, at which the head leaves that END block: every
-	// block is 28 decoder samples, so this is a multiple of 28, and the
-	// voice ends on the output sample whose step carries consumed_dec_fp to
-	// it. Independent of the pitch, which only sets the step. -1 when the
-	// head reaches no such block (the sample loops).
-	int32_t one_shot_end_dec;
 	// 1 between a key-on write and the next output sample: the SPU applies
 	// KON once per sample, after mixing the sample in progress.
 	int key_on_pending;
 
-	// Sample override (host replacement PCM) bookkeeping — audible-only
-	// state, never snapshotted: whether the last key-on played an
-	// override that outlasts the stock sample (its tail may ring out on
-	// an orphan source when the game keys off at the stock end), and
-	// whether the game's pitch writes are being ignored for this play.
-	int override_rings_out;
-	int pitch_pinned;
+	// The voice head, psx-spx "SPU ADPCM Samples" / "SPU ADPCM Pitch": the
+	// block being played, the repeat address register (LSAX, also loaded by
+	// a Loop Start block), the pitch counter (bit 12 and up: the sample in
+	// the block; bits 4-11: the interpolation index) and the decoder's
+	// filter history. decoded[0..2] are the last three samples of the
+	// previous block, decoded[3..30] the 28 of the current one, so the four
+	// most recent samples are always contiguous.
+	uint32_t cur_addr;
+	uint32_t counter;
+	int16_t  decoded[31];
+	int16_t  adpcm_old;
+	int16_t  adpcm_older;
+	uint8_t  endx;          // ENDX: a Loop End block was left since key-on
+	uint8_t  stock_ended;   // the head left an END block without REPEAT since key-on
+	int16_t  out;           // this sample's level after ENVX (PMON source)
+	// Decoder samples the head has advanced since key-on, in 1/4096ths, for
+	// the instrument (PsyX_SPUAL_GetVoiceHead).
+	int64_t consumed_dec_fp;
 
-	// Decode window of the last walk, [decode_lo, decode_hi) bytes of SPU
-	// RAM: attr.addr to the END-flagged block the walk stopped at. A
-	// SpuWrite into it re-syncs the voice (SPUAL_ResyncVoicesFor): SPU RAM
-	// is the source of the sound, the OpenAL buffer a cache of it.
+	// Voice volume: the registers as written, the current level, and the
+	// sweep envelope a register in sweep mode runs.
+	uint16_t vol_reg[2];
+	int16_t  vol_cur[2];
+	uint8_t  vol_sweep_on[2];
+	PsyX_SPUSweep vol_sweep[2];
+
+	// Sample override (host replacement PCM): audible only. The PCM lives
+	// in the override pool under ov_serial; the head, the envelope and the
+	// key status keep running on the stock sample in SPU RAM.
+	uint32_t ov_serial;     // 0: no override for this key-on
+	int64_t  ov_pos;        // position in the override PCM, 1/65536 samples
+	int      ov_rings_out;  // the file outlasts the stock sample
+	int      ov_flat;       // play at the file's rate, ignoring the pitch
+	int      ov_loops;      // the stock sample loops
+	int      ov_loop_start; // loop window in the override PCM, samples
+	int      ov_loop_len;
+
+	// Decode window [decode_lo, decode_hi) bytes of SPU RAM: attr.addr to
+	// the END block the walk from it stops at, widened by the repeat
+	// address's walk; the instrument's SpuWrite overlap test reads it.
 	uint32_t decode_lo;
 	uint32_t decode_hi;
-	// 1 while the last upload came from the sample override: host PCM,
-	// not SPU RAM, so a SpuWrite never re-syncs it.
-	int override_active;
-	// Decoder samples the head has advanced since key-on, in 1/4096ths
-	// (each envelope sample adds attr.pitch; pitch 0 holds the head as the
-	// hardware does). Snapshotted with the voice.
-	int64_t consumed_dec_fp;
 } SPUALVoice;
 
 const int s_spuVoiceCount = 24;
@@ -502,52 +498,221 @@ static void SPUAL_Voice_EnvKeyOff(SPUALVoice* v)
 	SPUAL_Voice_EnvPush(v);
 }
 
-/** @brief Decoder samples from `start_addr` to the end of the first block with loop_end set, -1 when that block also has loop_repeat or none is found.
- *
- * Walks 16-byte ADPCM blocks (28 decoder samples each) of SPU RAM from the
- * byte offset `start_addr`.
- * @param start_addr Byte offset of the first block in SPU RAM.
- * @return Block count to and including the END block, times 28; or -1. */
-static int32_t SPUAL_ScanOneShotEnd(uint32_t start_addr)
+
+// ─── Common registers ──────────────────────────────────────────────
+
+/* The SPU-wide state psx-spx describes beside the voices: main volume (a
+ * sweep-capable pair), CD audio input volume and enables, the noise
+ * generator, PMON/NON/EON masks, and the reverb unit with its registers,
+ * its buffer address and the 39-tap resampling histories. */
+typedef struct
 {
-	const int BLOCK_SIZE = 16;
-	const int SAMPLES_PER_BLOCK = 28;
-	const int MAX_BLOCKS = SPU_MEMSIZE / BLOCK_SIZE;
-	uint32_t addr = start_addr;
-	int blocks = 0;
-	for (int i = 0; i < MAX_BLOCKS; i++)
-	{
-		if (addr + BLOCK_SIZE > SPU_MEMSIZE) break;
-		uint8_t flags = s_SpuMemory.samplemem[addr + 1];
-		blocks++;
-		if (flags & 0x01) // loop_end
-		{
-			if (flags & 0x02) // loop_repeat → infinite
-				return -1;
-			return blocks * SAMPLES_PER_BLOCK;
-		}
-		addr += BLOCK_SIZE;
-	}
-	// Walked off SPU RAM without finding a loop_end. Treat as looping.
-	return -1;
+	uint16_t mvol_reg[2];
+	int16_t  mvol_cur[2];
+	uint8_t  mvol_sweep_on[2];
+	PsyX_SPUSweep mvol_sweep[2];
+
+	int16_t  cd_vol[2];        // AVOLL/AVOLR, plain multipliers
+	uint8_t  cd_enable;        // ATTR bit 0
+	uint8_t  cd_reverb;        // ATTR bit 2
+	uint8_t  reverb_master;    // ATTR bit 7
+	uint8_t  noise_step;       // ATTR bits 9-8
+	uint8_t  noise_shift;      // ATTR bits 13-10
+
+	uint32_t pmon;             // PMON0/1
+	uint32_t non;              // NON0/1
+
+	int32_t  noise_timer;
+	int16_t  noise_level;
+
+	uint16_t rev_regs[32];     // 1F801DC0h..1F801DFEh, dAPF1..vRIN
+	int16_t  rev_evol[2];      // EVOLL/EVOLR
+	uint32_t rev_esa;          // work area start, bytes
+	uint32_t rev_addr;         // BufferAddress, bytes
+	int16_t  rev_in[2][64];    // 44.1 kHz reverb input history
+	int16_t  rev_out[2][64];   // 22.05 kHz outputs, zero-stuffed at 44.1 kHz
+	uint32_t rev_pos;          // history write index (both rings)
+} SPUALCommon;
+
+static SPUALCommon s_common;
+
+static void SPUAL_Common_Reset(void)
+{
+	memset(&s_common, 0, sizeof(s_common));
+	s_common.mvol_reg[0] = s_common.mvol_reg[1] = 0x3FFF;
+	s_common.mvol_cur[0] = s_common.mvol_cur[1] = 0x7FFE;
+	s_common.cd_vol[0] = s_common.cd_vol[1] = 0x7FFF;
+	s_common.cd_enable = 1;
+	s_common.rev_esa = SPU_REALMEMSIZE - 16;
+	s_common.rev_addr = s_common.rev_esa;
+	s_common.noise_level = 1;
 }
 
-// Byte length of the ADPCM sample starting at `addr` (defined below with
-// the decoder).
-static int SPUAL_SampleByteLength(u_int addr, int max_bytes);
-static void SPUAL_ResyncVoicesFor(uint32_t lo, uint32_t hi);
+static inline int32_t SPUAL_Clamp16(int32_t v)
+{
+	return v < -0x8000 ? -0x8000 : (v > 0x7FFF ? 0x7FFF : v);
+}
 
-/* The decode window the head will cover from attr.addr: to the first
- * END-flagged block, capped like the upload walk. Set at key-on and after
- * every re-sync, with or without an audio device, since the SpuWrite
- * overlap test that feeds the guest-visible countdown reads it. */
+/* A volume register's sweep is the PsyX_SPUSweep generator above; cur is
+ * the register's current level, sweep_on whether the register is in sweep
+ * mode. */
+static void SPUAL_Sweep_Load(uint16_t reg, int16_t* cur, uint8_t* sweep_on, PsyX_SPUSweep* sweep)
+{
+	sweep->level = *cur;
+	PsyX_SPUSweep_Write(sweep, reg);
+	*cur = PsyX_SPUSweep_Level(sweep);
+	*sweep_on = sweep->sweeping;
+}
+
+static void SPUAL_Sweep_Tick(PsyX_SPUSweep* sweep, int16_t* cur)
+{
+	sweep->level = *cur;
+	PsyX_SPUSweep_Tick(sweep);
+	*cur = PsyX_SPUSweep_Level(sweep);
+}
+
+/** @brief The volume register libspu writes for a value and an SpuVoiceAttr/SpuCommonAttr volume mode.
+ *
+ * Direct mode (SPU_VOICE_DIRECT16) keeps bits 0-14 of the value. The sweep
+ * modes set bit 15 and the psx-spx mode bits (14 exponential, 13 decrease,
+ * 12 phase negative) the mode names, with the value's bits 0-6 as the
+ * sweep rate. The N/R suffix is read as the phase bit (normal, reverse).
+ * @param value The attribute's volume value.
+ * @param mode The attribute's volume mode.
+ * @return The register value. */
+static uint16_t SPUAL_Volume_Register(short value, int mode)
+{
+	static const uint16_t kModeBits[8] = {
+		0x0000, 0x8000, 0x9000, 0xA000, 0xB000, 0xC000, 0xD000, 0xE000
+	};
+	if (mode <= 0 || mode > 7)
+		return (uint16_t)value & 0x7FFF;
+	return (uint16_t)(kModeBits[mode] | ((uint16_t)value & 0x7F));
+}
+
+// ─── ADPCM decoding and interpolation ──────────────────────────────
+
+#include "PsyX_SPUAL_tables.inc"
+
+/* psx-spx, CD-XA ADPCM decoding (the SPU-ADPCM header is "reportedly same as
+ * for CD-XA"): pos/neg filter tables; SPU-ADPCM has five filters, 0..4. */
+static const int kAdpcmPos[5] = { 0,  60, 115,  98, 122 };
+static const int kAdpcmNeg[5] = { 0,   0, -52, -55, -60 };
+
+/** @brief Decode the 28 samples of the 16-byte SPU-ADPCM block at `addr` with the voice's filter history.
+ *
+ * s = (signed nibble SHL (12 - shift)) + ((old*f0 + older*f1 + 32) SAR 6),
+ * saturated to 16 bits; byte 0 holds the shift (bits 0-3) and filter (bits
+ * 4-6), bytes 2-15 the nibbles, low nibble first. A shift above 12 is taken
+ * as the nibble sign-extended to bit 15 and shifted right by it (psx-spx
+ * gives no value for 13-15); a filter above 4 decodes as filter 0 (psx-spx
+ * lists five).
+ * @param addr Block byte address in SPU RAM.
+ * @param out Receives 28 samples.
+ * @param old Previous sample, updated.
+ * @param older The one before, updated. */
+static void SPUAL_DecodeBlock(uint32_t addr, int16_t* out, int16_t* old, int16_t* older)
+{
+	const u_char* b = s_SpuMemory.samplemem + (addr & SPU_ADDR_MASK);
+	const int shift = b[0] & 0x0F;
+	int filter = (b[0] >> 4) & 0x07;
+	if (filter > 4) filter = 0;
+	const int f0 = kAdpcmPos[filter], f1 = kAdpcmNeg[filter];
+	int32_t o = *old, oo = *older;
+	for (int j = 0; j < 28; j++)
+	{
+		const int nib = (b[2 + (j >> 1)] >> ((j & 1) * 4)) & 0x0F;
+		int32_t s = (int32_t)(int16_t)(uint16_t)(nib << 12) >> shift;
+		s += (o * f0 + oo * f1 + 32) >> 6;
+		s = SPUAL_Clamp16(s);
+		out[j] = (int16_t)s;
+		oo = o;
+		o = s;
+	}
+	*old = (int16_t)o;
+	*older = (int16_t)oo;
+}
+
+/** @brief The voice's 4-point gaussian interpolation at its pitch counter.
+ *
+ * psx-spx "4-Point Gaussian Interpolation": i = counter bits 4-11;
+ * out = (g[0FFh-i]*oldest SAR 15) + (g[1FFh-i]*older SAR 15)
+ *     + (g[100h+i]*old SAR 15) + (g[000h+i]*new SAR 15),
+ * with new the sample the counter's bits 12 and up select.
+ * @param v The voice.
+ * @return The interpolated sample. */
+static int32_t SPUAL_Voice_Gauss(const SPUALVoice* v)
+{
+	const int i = (v->counter >> 4) & 0xFF;
+	const int k = (int)(v->counter >> 12) + 3;
+	int32_t out = ((int32_t)kGauss[0x0FF - i] * v->decoded[k - 3]) >> 15;
+	out += ((int32_t)kGauss[0x1FF - i] * v->decoded[k - 2]) >> 15;
+	out += ((int32_t)kGauss[0x100 + i] * v->decoded[k - 1]) >> 15;
+	out += ((int32_t)kGauss[0x000 + i] * v->decoded[k]) >> 15;
+	return out;
+}
+
+// ─── Voice head ────────────────────────────────────────────────────
+
+/** @brief Enter the block at the voice's current address: a Loop Start flag copies the address to the repeat register, and the block is decoded after the previous block's last three samples.
+ * @param v The voice. */
+static void SPUAL_Voice_EnterBlock(SPUALVoice* v)
+{
+	const uint8_t flags = s_SpuMemory.samplemem[(v->cur_addr & SPU_ADDR_MASK) + 1];
+	if (flags & 0x04)
+		v->attr.loop_addr = v->cur_addr;
+	v->decoded[0] = v->decoded[28];
+	v->decoded[1] = v->decoded[29];
+	v->decoded[2] = v->decoded[30];
+	SPUAL_DecodeBlock(v->cur_addr, v->decoded + 3, &v->adpcm_old, &v->adpcm_older);
+}
+
+/** @brief Advance the voice's pitch counter by `step` and the head over every block it leaves.
+ *
+ * Leaving a block reads its flags from SPU RAM as they are then (psx-spx:
+ * the header word of the current block is read every sample): Loop End sets
+ * ENDX and jumps to the repeat address, and without Loop Repeat the voice
+ * ends (psx-spx code 1, "End+Mute"); otherwise the head moves to the next
+ * block. A write to SPU RAM never moves the head. Addresses wrap at 512 KB;
+ * the start and repeat registers hold 8-byte units, so a byte address the
+ * game passes is taken down to its 8-byte boundary.
+ * @param v The voice.
+ * @param step The pitch step, 0..4000h.
+ * @return 0 when the voice ended at a block without Loop Repeat, else 1. */
+static int SPUAL_Voice_Advance(SPUALVoice* v, uint32_t step)
+{
+	v->counter += step;
+	while ((v->counter >> 12) >= 28)
+	{
+		v->counter -= 28u << 12;
+		const uint8_t flags = s_SpuMemory.samplemem[(v->cur_addr & SPU_ADDR_MASK) + 1];
+		if (flags & 0x01)
+		{
+			v->endx = 1;
+			if (!(flags & 0x02))
+			{
+				v->stock_ended = 1;
+				return 0;
+			}
+			v->cur_addr = v->attr.loop_addr & SPU_ADDR_MASK & ~7u;
+		}
+		else
+			v->cur_addr = (v->cur_addr + 16) & SPU_ADDR_MASK;
+		SPUAL_Voice_EnterBlock(v);
+	}
+	return 1;
+}
+
+/* Bytes from `addr` to and including the first END-flagged block, capped at
+ * the end of SPU RAM; *loops is 0 when that block lacks REPEAT, else 1 (a
+ * REPEAT bit there, or no END inside the cap). */
+static int SPUAL_SampleByteLength(u_int addr, int max_bytes);
+
 static int SPUAL_WalkLength(uint32_t addr, int* loops)
 {
 	int avail = SPU_REALMEMSIZE - (int)addr;
 	if (avail < 0) avail = 0;
 	int in_bytes = avail ? SPUAL_SampleByteLength(addr, avail) : 0;
-	/* The walk stops at the first END block; a REPEAT bit there, or no END
-	 * inside the cap, means the head comes back through the repeat address. */
 	*loops = 1;
 	if (in_bytes >= 16)
 	{
@@ -558,23 +723,15 @@ static int SPUAL_WalkLength(uint32_t addr, int* loops)
 	return in_bytes;
 }
 
-static int SPUAL_Voice_Head(const SPUALVoice* v, uint32_t* block_addr, uint32_t* in_block,
-                            uint32_t* repeat_out);
-
+/** @brief Set the voice's decode window: the walk from its start address, widened by the walk from its repeat register when the sample loops and the repeat address lies outside it.
+ * @param v The voice. */
 static void SPUAL_Voice_SetWindow(SPUALVoice* v)
 {
 	int loops = 0;
 	int in_bytes = SPUAL_WalkLength(v->attr.addr, &loops);
 	uint32_t lo = v->attr.addr;
 	uint32_t hi = v->attr.addr + (uint32_t)in_bytes;
-	/* A looping voice also reads from its repeat address (the game's
-	 * SPU_VOICE_LSAX write, or the last LOOP START block the head passed)
-	 * when that lies outside the walk from the start address; the blocks
-	 * it reaches from there extend the window. */
 	uint32_t repeat = v->attr.loop_addr;
-	uint32_t hb, ib;
-	if (SPUAL_Voice_Head(v, &hb, &ib, &repeat) < 0)
-		repeat = v->attr.loop_addr;
 	if (loops && repeat < SPU_REALMEMSIZE && (repeat < lo || repeat >= hi))
 	{
 		int l2;
@@ -586,154 +743,15 @@ static void SPUAL_Voice_SetWindow(SPUALVoice* v)
 	v->decode_hi = hi;
 }
 
-/** @brief Apply a latched key-on: restart the envelope in attack from 0 and the head at the start address.
- *
- * Runs at the first output-sample boundary after the key-on write (psx-spx,
- * SPU Voice Flags: KON starts the ADSR from 0 and the voice at its start
- * address; the SPU samples the register once per 44.1 kHz sample, so a
- * write takes effect after the sample being mixed). The END the head will
- * reach is read from SPU RAM as it is at that boundary.
- * @param v The voice. */
-static void SPUAL_Voice_KeyOn(SPUALVoice* v)
-{
-	v->key_on_pending = 0;
-	SPUAL_Voice_EnvKeyOn(v);
-	v->one_shot_end_dec = SPUAL_ScanOneShotEnd(v->attr.addr);
-	v->consumed_dec_fp = 0;
-	SPUAL_Voice_SetWindow(v);
-}
+// ─── Sample override pool and ring-out tails ───────────────────────
 
-/** @brief Report whether a one-shot voice's head has left its END block: the decoder position reached one_shot_end_dec at a nonzero pitch.
- * @param v The voice.
- * @return 1 when the END block is behind the head, else 0. */
-static int SPUAL_Voice_EndReached(const SPUALVoice* v)
-{
-	return v->one_shot_end_dec >= 0 && v->attr.pitch != 0 &&
-	       v->consumed_dec_fp >= (int64_t)v->one_shot_end_dec * 4096;
-}
-
-/* Replay the head from key-on over SPU RAM as it is now, following the
- * block flags the way the hardware does (LOOP START sets the repeat
- * address, END with REPEAT jumps to it, END without REPEAT ends the
- * sample), to the block the voice is in after the decoder samples it has
- * consumed. The first pass runs block by block; at the first repeat the
- * cycle it closes is measured and the remaining samples are reduced
- * modulo its length, so the walk is at most two passes long. Returns 1
- * with the block address, the samples into it and the repeat address in
- * force; 0 when the sample ended before now; -1 when a walk ran off the
- * 512 KB (the hardware wraps there; not modelled) or exceeded the step
- * bound. The replay reads today's flags for blocks the head passed under
- * earlier content; a stream whose flags move between refills is not
- * modelled. */
-static uint32_t s_headBoundBreaks = 0;
-
-static int SPUAL_Voice_Head(const SPUALVoice* v, uint32_t* block_addr, uint32_t* in_block,
-                            uint32_t* repeat_out)
-{
-	const int64_t MAX_STEPS = 3 * (SPU_REALMEMSIZE / 16);
-	uint64_t dec = (uint64_t)v->consumed_dec_fp / 4096ULL;
-	uint32_t addr = v->attr.addr;
-	uint32_t repeat = v->attr.loop_addr;
-	int64_t steps = 0;
-	int repeats = 0;
-	uint64_t dec_at_first_repeat = 0;
-	for (;;)
-	{
-		if (addr + 16 > SPU_REALMEMSIZE || steps++ > MAX_STEPS)
-		{
-			s_headBoundBreaks++;
-			return -1;
-		}
-		uint8_t flags = s_SpuMemory.samplemem[addr + 1];
-		if (flags & 0x04) repeat = addr;
-		if (dec < 28) break;
-		dec -= 28;
-		if (flags & 0x01)
-		{
-			if (!(flags & 0x02))
-				return 0;
-			/* The cycle is measured, not assumed: the samples between the
-			 * first and the second repeat are one pass over the blocks
-			 * every later pass reads (a LOOP START inside the pass moves
-			 * the repeat address the same way each time). */
-			if (repeats == 0)
-				dec_at_first_repeat = dec;
-			else if (repeats == 1)
-			{
-				uint64_t cycle = dec_at_first_repeat - dec;
-				if (cycle > 0)
-					dec %= cycle;
-			}
-			repeats++;
-			addr = repeat;
-			continue;
-		}
-		addr += 16;
-	}
-	*block_addr = addr;
-	*in_block = (uint32_t)dec;
-	if (repeat_out) *repeat_out = repeat;
-	return 1;
-}
-
-/** @brief Re-derive the decoder position of the END the head reaches next, by walking SPU RAM on from the head's block.
- *
- * An END without REPEAT sets one_shot_end_dec to the decoder sample at
- * which the head leaves it (block starts are multiples of 28 decoder
- * samples from key-on); a REPEAT bit sets -1 (the voice loops). A write
- * ahead of the head changes where the voice ends; a write behind it is met
- * on the next pass. The pitch does not enter: it sets the step only.
- * @param v The voice. */
-static void SPUAL_Voice_RescanFromHead(SPUALVoice* v)
-{
-	uint32_t addr, in_block;
-	int head = SPUAL_Voice_Head(v, &addr, &in_block, NULL);
-	if (head < 0)
-		return; /* unknown: keep the countdown */
-	if (head == 0)
-	{
-		/* The new content ends the sample at a block the head has passed:
-		 * the hardware voice is off. The next envelope sample keys it off. */
-		v->one_shot_end_dec = 0;
-		return;
-	}
-	const int64_t MAX_STEPS = SPU_REALMEMSIZE / 16;
-	uint64_t ahead = 0;
-	int64_t steps = 0;
-	uint32_t a = addr;
-	for (;;)
-	{
-		if (a + 16 > SPU_REALMEMSIZE || steps++ > MAX_STEPS)
-		{
-			v->one_shot_end_dec = -1;
-			return;
-		}
-		uint8_t flags = s_SpuMemory.samplemem[a + 1];
-		ahead += 28;
-		if (flags & 0x01)
-		{
-			if (flags & 0x02)
-			{
-				v->one_shot_end_dec = -1;
-				return;
-			}
-			break;
-		}
-		a += 16;
-	}
-	const uint64_t end = (uint64_t)(v->consumed_dec_fp / 4096) - in_block + ahead;
-	v->one_shot_end_dec = end > 0x7FFFFFFFULL ? -1 : (int32_t)end;
-}
-
-ALCdevice*	g_ALCdevice = NULL;
-ALCcontext* g_ALCcontext = NULL;
-int			g_SPUMuted = 0;
-
-/* Sample override: a host callback consulted by UpdateVoiceSample in
- * place of the SPU-RAM decode. It sits strictly below the voice's attr
- * mirror — the one-shot duration scan, the ADSR and the key-status
- * report all keep running on the stock addr/pitch — so only the audible
- * PCM changes. */
+/* Sample override: a host callback consulted at key-on in place of the
+ * SPU-RAM sample's sound. It sits strictly below the voice's register
+ * mirror: the head, the ADSR and the key-status report keep running on the
+ * stock addr/pitch, so only the audible PCM changes. The PCM is copied into
+ * a pool entry named by a serial, so a restored voice state finds its PCM
+ * while the entry lives; a state whose entry was evicted plays the stock
+ * sample. */
 static PsyX_SPUAL_SampleOverrideFn s_sampleOverride = NULL;
 
 extern "C" void PsyX_SPUAL_SetSampleOverride(PsyX_SPUAL_SampleOverrideFn fn)
@@ -741,372 +759,859 @@ extern "C" void PsyX_SPUAL_SetSampleOverride(PsyX_SPUAL_SampleOverrideFn fn)
 	s_sampleOverride = fn;
 }
 
+#define SPUAL_OV_POOL 48
+typedef struct { uint32_t serial; short* pcm; int count; unsigned int rate; } SPUALOverridePCM;
+static SPUALOverridePCM s_ovPool[SPUAL_OV_POOL];
+static uint32_t s_ovSerial = 0;
+
 /* Ring-out tails. A replacement longer than the stock sample must not
- * change when the game learns the sound ended (that tick is game state),
- * but nothing says the ear has to stop hearing it: on the game's key-off
- * at the stock end the voice hands its playing source to this pool and
- * takes a fresh one, so the tail finishes on its own while the voice is
- * free for the game's next sound. A deliberate key-off (the sample had
- * not expired) stops the sound as always. */
+ * change when the game learns the sound ended (that tick is game state):
+ * when the head leaves the stock END block the remaining override PCM moves
+ * to a tail slot that plays at the voice's volume and level of that moment,
+ * and the voice is free for the game's next sound. Audible only: tails are
+ * not part of the saved state and do not advance while the host speculates. */
 #define SPUAL_ORPHANS 8
-static struct { ALuint src, buf; } s_orphans[SPUAL_ORPHANS];
-static int s_orphanInit = 0;
+typedef struct { uint32_t serial; int64_t pos; uint32_t step; int32_t gain[2]; } SPUALOrphan;
+static SPUALOrphan s_orphans[SPUAL_ORPHANS];
 static unsigned s_orphanNext = 0;
 
-static void SPUAL_OrphansInit(void)
+static const SPUALOverridePCM* SPUAL_Override_Find(uint32_t serial)
 {
-	if (s_orphanInit) return;
-	for (int i = 0; i < SPUAL_ORPHANS; i++)
-	{
-		alGenSources(1, &s_orphans[i].src);
-		alGenBuffers(1, &s_orphans[i].buf);
-#ifdef AL_SOFT_source_resampler
-		alSourcei(s_orphans[i].src, AL_SOURCE_RESAMPLER_SOFT, 2);
-#endif
-		alSourcei(s_orphans[i].src, AL_SOURCE_RELATIVE, AL_TRUE);
-	}
-	s_orphanInit = 1;
+	if (!serial) return NULL;
+	for (int i = 0; i < SPUAL_OV_POOL; i++)
+		if (s_ovPool[i].serial == serial && s_ovPool[i].pcm)
+			return &s_ovPool[i];
+	return NULL;
 }
 
-/* Hand the voice's playing source to the pool and give it the pool
- * entry's idle one (state and bindings are per-source, so swapping the
- * ids is the whole handoff). */
-static void SPUAL_OrphanVoice(SPUALVoice* v)
+/** @brief Whether a voice or a tail plays the pool entry `serial`. */
+static int SPUAL_Override_InUse(uint32_t serial)
 {
-	if (!s_orphanInit || v->alSource == AL_NONE) return;
-	int pick = -1;
+	for (int i = 0; i < s_spuVoiceCount; i++)
+		if (g_SpuVoices[i].ov_serial == serial) return 1;
 	for (int i = 0; i < SPUAL_ORPHANS; i++)
+		if (s_orphans[i].serial == serial) return 1;
+	return 0;
+}
+
+/** @brief Copy override PCM into the pool, evicting the oldest entry nothing plays.
+ * @return The new entry's serial, 0 when no entry is free or the copy failed. */
+static uint32_t SPUAL_Override_Store(const short* pcm, int count, unsigned int rate)
+{
+	int pick = -1;
+	uint32_t oldest = 0xFFFFFFFFu;
+	for (int i = 0; i < SPUAL_OV_POOL; i++)
 	{
-		ALint st = AL_STOPPED;
-		alGetSourcei(s_orphans[i].src, AL_SOURCE_STATE, &st);
-		if (st != AL_PLAYING) { pick = i; break; }
+		if (!s_ovPool[i].pcm) { pick = i; break; }
+		if (!SPUAL_Override_InUse(s_ovPool[i].serial) && s_ovPool[i].serial < oldest)
+		{
+			oldest = s_ovPool[i].serial;
+			pick = i;
+		}
 	}
-	if (pick < 0) { pick = (int)(s_orphanNext++ % SPUAL_ORPHANS); alSourceStop(s_orphans[pick].src); }
-	alSourcei(s_orphans[pick].src, AL_BUFFER, 0);
-	ALuint ts = s_orphans[pick].src, tb = s_orphans[pick].buf;
-	s_orphans[pick].src = v->alSource; s_orphans[pick].buf = v->alBuffer;
-	v->alSource = ts; v->alBuffer = tb;
+	if (pick < 0) return 0;
+	short* buf = (short*)realloc(s_ovPool[pick].pcm, (size_t)count * sizeof(short));
+	if (!buf) return 0;
+	memcpy(buf, pcm, (size_t)count * sizeof(short));
+	s_ovPool[pick].pcm = buf;
+	s_ovPool[pick].count = count;
+	s_ovPool[pick].rate = rate;
+	s_ovPool[pick].serial = ++s_ovSerial;
+	return s_ovPool[pick].serial;
+}
+
+/** @brief The override step per output sample in 1/65536 samples of the override PCM: the file's rate over 44100, times pitch/1000h unless flat. */
+static uint32_t SPUAL_Override_Step(const SPUALVoice* v, const SPUALOverridePCM* p)
+{
+	uint64_t num = (uint64_t)p->rate << 16;
+	if (!v->ov_flat)
+		num = (num * v->attr.pitch) >> 12;
+	return (uint32_t)(num / 44100u);
+}
+
+/** @brief Linear interpolation of override PCM at a 1/65536 position; 0 past the end. */
+static int32_t SPUAL_Override_At(const SPUALOverridePCM* p, int64_t pos)
+{
+	const int64_t idx = pos >> 16;
+	if (idx < 0 || idx >= p->count) return 0;
+	const int32_t a = p->pcm[idx];
+	const int32_t b = idx + 1 < p->count ? p->pcm[idx + 1] : a;
+	const int32_t f = (int32_t)(pos & 0xFFFF);
+	return a + (((b - a) * f) >> 16);
+}
+
+/** @brief Wrap a looping override position into its loop window (the window the file carries, else the whole PCM). */
+static void SPUAL_Override_Wrap(SPUALVoice* v, const SPUALOverridePCM* p)
+{
+	if (!v->ov_loops || (v->ov_pos >> 16) < p->count) return;
+	int ls = 0, ll = p->count;
+	if (v->ov_loop_len > 0 && v->ov_loop_start >= 0 && v->ov_loop_start + v->ov_loop_len <= p->count)
+	{
+		ls = v->ov_loop_start;
+		ll = v->ov_loop_len;
+	}
+	if (ll <= 0) return;
+	const int64_t end = (int64_t)(ls + ll) << 16;
+	while (v->ov_pos >= end)
+		v->ov_pos -= (int64_t)ll << 16;
 }
 
 extern "C" void PsyX_SPUAL_StopOrphans(void)
 {
-	if (!s_orphanInit) return;
-	for (int i = 0; i < SPUAL_ORPHANS; i++)
-		alSourceStop(s_orphans[i].src);
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	memset(s_orphans, 0, sizeof(s_orphans));
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
 }
 
-extern "C" const u_char* PsyX_SPUAL_MemPtr(unsigned int* size_out)
+/** @brief Hand the voice's override PCM, from its current position, to a tail slot at the given gains. */
+static void SPUAL_Orphan_Start(SPUALVoice* v, const SPUALOverridePCM* p, int32_t gl, int32_t gr)
 {
-	if (size_out) *size_out = SPU_REALMEMSIZE;
-	return s_SpuMemory.samplemem;
+	int pick = -1;
+	for (int i = 0; i < SPUAL_ORPHANS; i++)
+		if (!s_orphans[i].serial) { pick = i; break; }
+	if (pick < 0) pick = (int)(s_orphanNext++ % SPUAL_ORPHANS);
+	s_orphans[pick].serial = v->ov_serial;
+	s_orphans[pick].pos = v->ov_pos;
+	s_orphans[pick].step = SPUAL_Override_Step(v, p);
+	s_orphans[pick].gain[0] = gl;
+	s_orphans[pick].gain[1] = gr;
 }
 
-/* --- Audio capture (OpenAL loopback). Enabled by g_psyx_audioCaptureMode,
- *     set by the host (openpete) before PsyX_SPUAL_InitSound, so ONLY
- *     recording sessions switch to a loopback device — normal playback keeps
- *     the real `alcOpenDevice` path untouched. In loopback mode OpenAL does
- *     not auto-play; PsyX_SPUAL_TickEnvelope pulls the mixed PCM with
- *     alcRenderSamplesSOFT, optionally pushes it to an SDL audio stream for
- *     live monitoring, and tees a copy into a ring the host drains into the
- *     recorder (PsyX_SPUAL_CaptureDrain). See openpete-record-audio.md. */
-extern "C" int g_psyx_audioCaptureMode = 0;
-static int  s_alLoopback = 0;           /* loopback device live */
-static LPALCLOOPBACKOPENDEVICESOFT s_alcLoopbackOpenDeviceSOFT = NULL;
-static LPALCRENDERSAMPLESSOFT      s_alcRenderSamplesSOFT      = NULL;
-static SDL_AudioStream* s_capPlayback = NULL;   /* live monitor (best-effort) */
+// ─── Voice key on / off ────────────────────────────────────────────
 
-/* Mixed stereo s16 @ 44100 capture ring. Single-threaded under cooperative
- * fibers, but guarded for safety. Indices/counts are in stereo frames. */
+static uint32_t s_pendingOverride[24];   // override serial chosen at the key-on write
+static int s_pendingRingsOut[24], s_pendingFlat[24], s_pendingLoops[24];
+static int s_pendingLoopStart[24], s_pendingLoopLen[24];
+
+/** @brief Apply a latched key-on: restart the envelope in attack from 0 and the head at the start address.
+ *
+ * Runs at the first output-sample boundary after the key-on write (psx-spx,
+ * SPU Voice Flags: KON starts the ADSR from 0 and copies the start address
+ * to the current address, in the register's 8-byte units; the SPU samples
+ * the register once per 44.1 kHz sample, so a write takes effect after the
+ * sample being mixed). ENDX
+ * clears; the decoder history and the interpolation samples start at 0.
+ * @param v The voice. */
+static void SPUAL_Voice_KeyOn(SPUALVoice* v)
+{
+	const int vi = (int)(v - g_SpuVoices);
+	v->key_on_pending = 0;
+	SPUAL_Voice_EnvKeyOn(v);
+	v->cur_addr = v->attr.addr & SPU_ADDR_MASK & ~7u;
+	v->counter = 0;
+	v->consumed_dec_fp = 0;
+	v->endx = 0;
+	v->stock_ended = 0;
+	v->adpcm_old = v->adpcm_older = 0;
+	memset(v->decoded, 0, sizeof(v->decoded));
+	SPUAL_Voice_EnterBlock(v);
+	SPUAL_Voice_SetWindow(v);
+	v->ov_serial = s_pendingOverride[vi];
+	v->ov_rings_out = s_pendingRingsOut[vi];
+	v->ov_flat = s_pendingFlat[vi];
+	v->ov_loops = s_pendingLoops[vi];
+	v->ov_loop_start = s_pendingLoopStart[vi];
+	v->ov_loop_len = s_pendingLoopLen[vi];
+	v->ov_pos = 0;
+	s_pendingOverride[vi] = 0;
+}
+
+/** @brief Consult the sample override for a key-on write of voice `vi` at its current start address, latching its answer for the key-on.
+ *
+ * The callback receives the stock sample's length (28 samples per block
+ * from the start address to the first END block) and whether that block
+ * repeats. The returned PCM is copied to the pool before `done` is called.
+ * A replacement whose wall duration at its rate exceeds the stock sample's
+ * rings out on a tail when the stock sample ends.
+ * @param vi Voice index. */
+static void SPUAL_Override_Consult(int vi)
+{
+	SPUALVoice* v = &g_SpuVoices[vi];
+	s_pendingOverride[vi] = 0;
+	if (!s_sampleOverride) return;
+	const uint32_t addr = v->attr.addr;
+	int avail = SPU_REALMEMSIZE - (int)addr;
+	if (avail <= 0) return;
+	const int in_bytes = SPUAL_SampleByteLength(addr, avail);
+	const int count = (in_bytes / 16) * 28;
+	if (count == 0) return;
+	const uint8_t last = s_SpuMemory.samplemem[addr + in_bytes - 16 + 1];
+	const int loops = (last & 0x01) && (last & 0x02);
+	PsyX_SPUAL_SampleOverride ov;
+	memset(&ov, 0, sizeof ov);
+	if (!s_sampleOverride(vi, addr, count, loops, &ov) || !ov.pcm || ov.count <= 0 || ov.rate <= 0)
+		return;
+	const long long stock_wall = ((long long)count * ov.rate + 44099) / 44100;
+	ov.rings_out = (!loops && ov.count > stock_wall) ? 1 : 0;
+	s_pendingOverride[vi] = SPUAL_Override_Store(ov.pcm, ov.count, ov.rate);
+	s_pendingRingsOut[vi] = ov.rings_out;
+	s_pendingFlat[vi] = ov.flat ? 1 : 0;
+	s_pendingLoops[vi] = loops;
+	s_pendingLoopStart[vi] = ov.loop_start;
+	s_pendingLoopLen[vi] = ov.loop_len;
+	if (ov.done) ov.done(&ov);
+}
+
+// ─── Noise and reverb ──────────────────────────────────────────────
+
+/** @brief Run the noise generator one 44.1 kHz cycle (psx-spx "SPU Noise Generator").
+ *
+ * Timer -= step (4..7); parity = level bits 15^12^11^10^1; on Timer < 0 the
+ * level shifts left taking the parity bit and the timer reloads with
+ * 20000h SHR shift, twice when needed. */
+static void SPUAL_Noise_Tick(void)
+{
+	s_common.noise_timer -= 4 + s_common.noise_step;
+	const uint16_t lv = (uint16_t)s_common.noise_level;
+	const int parity = ((lv >> 15) ^ (lv >> 12) ^ (lv >> 11) ^ (lv >> 10) ^ 1) & 1;
+	if (s_common.noise_timer < 0)
+	{
+		s_common.noise_level = (int16_t)(uint16_t)((lv << 1) | parity);
+		s_common.noise_timer += 0x20000 >> s_common.noise_shift;
+		if (s_common.noise_timer < 0)
+			s_common.noise_timer += 0x20000 >> s_common.noise_shift;
+	}
+}
+
+static unsigned long long s_reverbTicks = 0;   // 22.05 kHz reverb cycles run
+
+/** @brief Byte address of a reverb buffer word: BufferAddress plus a register offset (8-byte units) plus `bytes`, wrapped within ESA..7FFFEh. */
+static uint32_t SPUAL_Reverb_Addr(uint32_t reg, int bytes)
+{
+	const int64_t esa = s_common.rev_esa;
+	const int64_t size = (int64_t)SPU_REALMEMSIZE - esa;
+	if (size <= 0) return (uint32_t)esa & ~1u;
+	int64_t a = (int64_t)s_common.rev_addr + (int64_t)reg * 8 + bytes - esa;
+	a %= size;
+	if (a < 0) a += size;
+	return (uint32_t)(esa + a) & ~1u;
+}
+
+static int16_t SPUAL_Reverb_Read(uint32_t reg, int bytes)
+{
+	const uint32_t a = SPUAL_Reverb_Addr(reg, bytes);
+	return (int16_t)(s_SpuMemory.samplemem[a] | (s_SpuMemory.samplemem[a + 1] << 8));
+}
+
+static void SPUAL_Reverb_Write(uint32_t reg, int32_t value)
+{
+	if (!s_common.reverb_master) return;
+	const uint32_t a = SPUAL_Reverb_Addr(reg, 0);
+	const int16_t v = (int16_t)SPUAL_Clamp16(value);
+	s_SpuMemory.samplemem[a] = (u_char)(v & 0xFF);
+	s_SpuMemory.samplemem[a + 1] = (u_char)((uint16_t)v >> 8);
+}
+
+static inline int32_t SPUAL_Mul(int32_t a, int32_t b)
+{
+	return (a * b) >> 15;
+}
+
+/** @brief One 22.05 kHz reverb cycle on the resampled inputs, returning the outputs before upsampling (psx-spx "SPU Reverb Formula").
+ *
+ * Same-side and different-side reflections, the four combs, two all-pass
+ * filters, then the EVOL output volumes; intermediates saturate to 16 bits
+ * and memory writes are skipped while the reverb master enable is clear
+ * (the reads still run). Left and right are computed in the same cycle,
+ * not on alternate 44.1 kHz cycles as the hardware does. BufferAddress
+ * then steps by 2 and wraps to ESA.
+ * @param lin Resampled left input.
+ * @param rin Resampled right input.
+ * @param lout Left output.
+ * @param rout Right output. */
+static void SPUAL_Reverb_Cycle(int32_t lin, int32_t rin, int32_t* lout, int32_t* rout)
+{
+	const uint16_t* r = s_common.rev_regs;
+	const int32_t dAPF1 = r[0], dAPF2 = r[1];
+	const int32_t vIIR = (int16_t)r[2], vCOMB1 = (int16_t)r[3], vCOMB2 = (int16_t)r[4];
+	const int32_t vCOMB3 = (int16_t)r[5], vCOMB4 = (int16_t)r[6], vWALL = (int16_t)r[7];
+	const int32_t vAPF1 = (int16_t)r[8], vAPF2 = (int16_t)r[9];
+	const uint32_t mLSAME = r[10], mRSAME = r[11], mLCOMB1 = r[12], mRCOMB1 = r[13];
+	const uint32_t mLCOMB2 = r[14], mRCOMB2 = r[15], dLSAME = r[16], dRSAME = r[17];
+	const uint32_t mLDIFF = r[18], mRDIFF = r[19], mLCOMB3 = r[20], mRCOMB3 = r[21];
+	const uint32_t mLCOMB4 = r[22], mRCOMB4 = r[23], dLDIFF = r[24], dRDIFF = r[25];
+	const uint32_t mLAPF1 = r[26], mRAPF1 = r[27], mLAPF2 = r[28], mRAPF2 = r[29];
+	const int32_t vLIN = (int16_t)r[30], vRIN = (int16_t)r[31];
+
+	const int32_t Lin = SPUAL_Clamp16(SPUAL_Mul(vLIN, lin));
+	const int32_t Rin = SPUAL_Clamp16(SPUAL_Mul(vRIN, rin));
+
+	if (s_common.reverb_master)
+	{
+		int32_t p;
+		p = SPUAL_Reverb_Read(mLSAME, -2);
+		SPUAL_Reverb_Write(mLSAME, SPUAL_Mul(SPUAL_Clamp16(Lin + SPUAL_Mul(SPUAL_Reverb_Read(dLSAME, 0), vWALL) - p), vIIR) + p);
+		p = SPUAL_Reverb_Read(mRSAME, -2);
+		SPUAL_Reverb_Write(mRSAME, SPUAL_Mul(SPUAL_Clamp16(Rin + SPUAL_Mul(SPUAL_Reverb_Read(dRSAME, 0), vWALL) - p), vIIR) + p);
+		p = SPUAL_Reverb_Read(mLDIFF, -2);
+		SPUAL_Reverb_Write(mLDIFF, SPUAL_Mul(SPUAL_Clamp16(Lin + SPUAL_Mul(SPUAL_Reverb_Read(dRDIFF, 0), vWALL) - p), vIIR) + p);
+		p = SPUAL_Reverb_Read(mRDIFF, -2);
+		SPUAL_Reverb_Write(mRDIFF, SPUAL_Mul(SPUAL_Clamp16(Rin + SPUAL_Mul(SPUAL_Reverb_Read(dLDIFF, 0), vWALL) - p), vIIR) + p);
+	}
+
+	int32_t L = SPUAL_Clamp16(SPUAL_Mul(vCOMB1, SPUAL_Reverb_Read(mLCOMB1, 0)) + SPUAL_Mul(vCOMB2, SPUAL_Reverb_Read(mLCOMB2, 0)) +
+	                          SPUAL_Mul(vCOMB3, SPUAL_Reverb_Read(mLCOMB3, 0)) + SPUAL_Mul(vCOMB4, SPUAL_Reverb_Read(mLCOMB4, 0)));
+	int32_t R = SPUAL_Clamp16(SPUAL_Mul(vCOMB1, SPUAL_Reverb_Read(mRCOMB1, 0)) + SPUAL_Mul(vCOMB2, SPUAL_Reverb_Read(mRCOMB2, 0)) +
+	                          SPUAL_Mul(vCOMB3, SPUAL_Reverb_Read(mRCOMB3, 0)) + SPUAL_Mul(vCOMB4, SPUAL_Reverb_Read(mRCOMB4, 0)));
+
+	int32_t t;
+	t = SPUAL_Reverb_Read(mLAPF1 - dAPF1, 0);
+	L = SPUAL_Clamp16(L - SPUAL_Mul(vAPF1, t));
+	SPUAL_Reverb_Write(mLAPF1, L);
+	L = SPUAL_Clamp16(SPUAL_Mul(L, vAPF1) + t);
+	t = SPUAL_Reverb_Read(mRAPF1 - dAPF1, 0);
+	R = SPUAL_Clamp16(R - SPUAL_Mul(vAPF1, t));
+	SPUAL_Reverb_Write(mRAPF1, R);
+	R = SPUAL_Clamp16(SPUAL_Mul(R, vAPF1) + t);
+
+	t = SPUAL_Reverb_Read(mLAPF2 - dAPF2, 0);
+	L = SPUAL_Clamp16(L - SPUAL_Mul(vAPF2, t));
+	SPUAL_Reverb_Write(mLAPF2, L);
+	L = SPUAL_Clamp16(SPUAL_Mul(L, vAPF2) + t);
+	t = SPUAL_Reverb_Read(mRAPF2 - dAPF2, 0);
+	R = SPUAL_Clamp16(R - SPUAL_Mul(vAPF2, t));
+	SPUAL_Reverb_Write(mRAPF2, R);
+	R = SPUAL_Clamp16(SPUAL_Mul(R, vAPF2) + t);
+
+	*lout = SPUAL_Clamp16(SPUAL_Mul(L, s_common.rev_evol[0]));
+	*rout = SPUAL_Clamp16(SPUAL_Mul(R, s_common.rev_evol[1]));
+
+	uint32_t next = (s_common.rev_addr + 2) & 0x7FFFE;
+	s_common.rev_addr = next < s_common.rev_esa ? s_common.rev_esa : next;
+	s_reverbTicks++;
+}
+
+/** @brief The 39-tap reverb resampling FIR over a 64-entry history ending at `pos`, SAR 15. */
+static int32_t SPUAL_Reverb_Fir(const int16_t* hist, uint32_t pos)
+{
+	int32_t acc = 0;
+	for (int k = 0; k < 39; k++)
+		acc += (int32_t)kReverbFir[k] * hist[(pos - (uint32_t)k) & 63];
+	return acc >> 15;
+}
+
+/** @brief Feed one 44.1 kHz sample of reverb input and return one 44.1 kHz sample of reverb output.
+ *
+ * psx-spx "Reverb Buffer Resampling": input and output pass the 39-tap
+ * FIR; the reverb cycle runs on every second sample at 22.05 kHz on the
+ * filtered input, and its output is zero-stuffed back to 44.1 kHz and
+ * filtered with twice the gain (half the taps meet zeros). The unit runs
+ * only while the reverb master enable is set or an output volume is
+ * nonzero (psx-spx: reads continue with the master enable clear).
+ * @param inl Left input (the EON voices' and, if enabled, CD's sum).
+ * @param inr Right input.
+ * @param outl Left output.
+ * @param outr Right output. */
+static void SPUAL_Reverb_Sample(int32_t inl, int32_t inr, int32_t* outl, int32_t* outr)
+{
+	*outl = *outr = 0;
+	if (!s_common.reverb_master && !s_common.rev_evol[0] && !s_common.rev_evol[1])
+		return;
+	const uint32_t pos = ++s_common.rev_pos;
+	s_common.rev_in[0][pos & 63] = (int16_t)SPUAL_Clamp16(inl);
+	s_common.rev_in[1][pos & 63] = (int16_t)SPUAL_Clamp16(inr);
+	int32_t wl = 0, wr = 0;
+	if (pos & 1)
+		SPUAL_Reverb_Cycle(SPUAL_Reverb_Fir(s_common.rev_in[0], pos), SPUAL_Reverb_Fir(s_common.rev_in[1], pos), &wl, &wr);
+	s_common.rev_out[0][pos & 63] = (int16_t)wl;
+	s_common.rev_out[1][pos & 63] = (int16_t)wr;
+	*outl = SPUAL_Clamp16(SPUAL_Reverb_Fir(s_common.rev_out[0], pos) * 2);
+	*outr = SPUAL_Clamp16(SPUAL_Reverb_Fir(s_common.rev_out[1], pos) * 2);
+}
+
+// ─── CD audio input port ───────────────────────────────────────────
+
+/* The SPU's CD audio input: stereo frames at 44.1 kHz the CD decoder hands
+ * over (XA-ADPCM after its zigzag interpolation), consumed one frame per
+ * output sample while the input is enabled. Host data, not saved state: a
+ * speculating host neither consumes it nor lets the producer fill it. */
+/* Six stereo 37800 Hz XA sectors (2352 output frames each) beyond the
+ * room the XA pump requires before decoding a sector (9424 frames, the
+ * largest sector output). */
+#define SPUAL_CD_FRAMES (6 * 2352 + 9424)
+static int16_t  s_cdRing[SPUAL_CD_FRAMES * 2];
+static uint32_t s_cdHead = 0, s_cdTail = 0, s_cdCount = 0;
+static float    s_cdGain = 1.0f;
+static unsigned long long s_cdConsumed = 0, s_cdStarved = 0;
+
+static uint32_t s_cdSpecRead = 0;   /* frames read while speculating */
+static uint32_t s_cdClears = 0;     /* PsyX_SPUAL_CDInputClear calls */
+
+extern "C" int PsyX_SPUAL_CDInputSpace(void)
+{
+	/* Frames read while speculating still hold their slots: a discarded
+	 * speculation rewinds the read side over them. */
+	return SPUAL_CD_FRAMES - (int)s_cdCount - (int)s_cdSpecRead;
+}
+
+extern "C" int PsyX_SPUAL_CDInputPush(const short* pcm, int frames, int channels)
+{
+	if (!pcm || frames <= 0 || (channels != 1 && channels != 2)) return 0;
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	int n = 0;
+	for (; n < frames && s_cdCount + s_cdSpecRead < SPUAL_CD_FRAMES; n++)
+	{
+		const short l = pcm[n * channels];
+		const short r = channels == 2 ? pcm[n * channels + 1] : l;
+		s_cdRing[s_cdHead * 2 + 0] = l;
+		s_cdRing[s_cdHead * 2 + 1] = r;
+		s_cdHead = (s_cdHead + 1) % SPUAL_CD_FRAMES;
+		s_cdCount++;
+	}
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+	return n;
+}
+
+extern "C" void PsyX_SPUAL_CDInputClear(void)
+{
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	s_cdHead = s_cdTail = s_cdCount = 0;
+	s_cdSpecRead = 0;
+	s_cdClears++;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+}
+
+extern "C" void PsyX_SPUAL_CDInputSetGain(float gain)
+{
+	s_cdGain = gain < 0.0f ? 0.0f : gain;
+}
+
+extern "C" void PsyX_SPUAL_CDInputStats(unsigned long long* consumed, unsigned long long* starved)
+{
+	if (consumed) *consumed = s_cdConsumed;
+	if (starved) *starved = s_cdStarved;
+}
+
+// ─── Mixer ─────────────────────────────────────────────────────────
+
+ALCdevice*	g_ALCdevice = NULL;
+ALCcontext* g_ALCcontext = NULL;
+int			g_SPUMuted = 0;
+
+static int s_speculating = 0;           // frames go to the speculation buffer
+
+/* Host-side SPU inputs a speculation advances and a discarded speculation
+ * rewinds: the CD input's read side (frames read while speculating keep
+ * their ring slots, PsyX_SPUAL_CDInputSpace) and the ring-out tails. */
+static struct
+{
+	uint32_t tail, clears;
+	unsigned long long consumed, starved;
+	int had_data;
+	SPUALOrphan orphans[SPUAL_ORPHANS];
+	unsigned orphan_next;
+} s_specSave;
+static int s_cdHadData = 0;
+
+/** @brief Advance a running voice by one output sample: the head by its pitch step, then the envelope; the voice ends with ENVX 0 when the head leaves an END block without REPEAT.
+ *
+ * psx-spx "Pitch Counter": Step = VxPitch; with PMON set (voice > 0) Step =
+ * (SignExpand16(Step) * (VxOUTX(x-1) + 8000h)) SAR 15 AND FFFFh; a step
+ * above 3FFFh is 4000h. A voice ending with a ring-out override hands the
+ * rest of its PCM to a tail first.
+ * @param v The voice; its phase is not Off.
+ * @param vi Its index. */
+static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
+{
+	int32_t step = v->attr.pitch & 0xFFFF;
+	if (vi > 0 && (s_common.pmon & (1u << vi)))
+	{
+		const int32_t factor = (int32_t)g_SpuVoices[vi - 1].out + 0x8000;
+		step = (int32_t)(int16_t)(uint16_t)step;
+		step = (step * factor) >> 15;
+		step &= 0xFFFF;
+	}
+	if (step > 0x3FFF)
+		step = 0x4000;
+	v->consumed_dec_fp += step;
+	const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
+	if (p)
+	{
+		v->ov_pos += SPUAL_Override_Step(v, p);
+		SPUAL_Override_Wrap(v, p);
+	}
+	if (!SPUAL_Voice_Advance(v, (uint32_t)step))
+	{
+		if (p && v->ov_rings_out)
+			SPUAL_Orphan_Start(v, p, ((int32_t)v->vol_cur[0] * v->adsr_volume) >> 15,
+			                   ((int32_t)v->vol_cur[1] * v->adsr_volume) >> 15);
+		v->adsr_phase = PSYX_SPU_ENV_OFF;
+		v->adsr_volume = 0;
+		return;
+	}
+	SPUAL_Voice_EnvTick(v);
+}
+
+/** @brief Render one 44.1 kHz stereo frame and advance the SPU by one sample.
+ *
+ * Per voice (psx-spx): the gaussian-interpolated sample (the noise level
+ * with NON set; the override PCM when one plays), times ENVX SAR 15 (the
+ * voice's OUTX), times the current left/right volume SAR 15; summed, and
+ * into the reverb input for EON voices. Then the head and envelope step, the
+ * volume sweeps run, and a latched key-on applies. The CD input frame
+ * (times AVOL SAR 15) and the reverb output join the sum, which saturates
+ * to 16 bits and takes the main volume. The accumulator width and the
+ * saturation points of the voice sum are not documented; the sum is
+ * 32-bit and saturates once.
+ * @param out Receives the left and right sample. */
+static void SPUAL_RenderSample(int16_t* out)
+{
+	SPUAL_Noise_Tick();
+	int32_t sumL = 0, sumR = 0, revL = 0, revR = 0;
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		SPUALVoice* v = &g_SpuVoices[i];
+		if (v->adsr_phase != PSYX_SPU_ENV_OFF)
+		{
+			int32_t s;
+			const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
+			if (s_common.non & (1u << i))
+				s = s_common.noise_level;
+			else if (p)
+				s = SPUAL_Override_At(p, v->ov_pos);
+			else
+				s = SPUAL_Voice_Gauss(v);
+			s = (s * v->adsr_volume) >> 15;
+			v->out = (int16_t)s;
+			const int32_t l = (s * v->vol_cur[0]) >> 15;
+			const int32_t r = (s * v->vol_cur[1]) >> 15;
+			sumL += l;
+			sumR += r;
+			if (v->reverb)
+			{
+				revL += l;
+				revR += r;
+			}
+			SPUAL_Voice_Step(v, i);
+		}
+		else
+			v->out = 0;
+		for (int c = 0; c < 2; c++)
+			if (v->vol_sweep_on[c])
+				SPUAL_Sweep_Tick(&v->vol_sweep[c], &v->vol_cur[c]);
+		if (v->key_on_pending)
+			SPUAL_Voice_KeyOn(v);
+	}
+
+	{
+		for (int i = 0; i < SPUAL_ORPHANS; i++)
+		{
+			SPUALOrphan* o = &s_orphans[i];
+			const SPUALOverridePCM* p = SPUAL_Override_Find(o->serial);
+			if (!p || (o->pos >> 16) >= p->count)
+			{
+				o->serial = 0;
+				continue;
+			}
+			const int32_t s = SPUAL_Override_At(p, o->pos);
+			sumL += (s * o->gain[0]) >> 15;
+			sumR += (s * o->gain[1]) >> 15;
+			o->pos += o->step;
+		}
+		if (s_common.cd_enable)
+		{
+			if (s_cdCount > 0)
+			{
+				int32_t cl = s_cdRing[s_cdTail * 2 + 0], cr = s_cdRing[s_cdTail * 2 + 1];
+				s_cdTail = (s_cdTail + 1) % SPUAL_CD_FRAMES;
+				s_cdCount--;
+				s_cdConsumed++;
+				if (s_speculating)
+					s_cdSpecRead++;
+				s_cdHadData = 1;
+				cl = (int32_t)(((cl * s_common.cd_vol[0]) >> 15) * s_cdGain);
+				cr = (int32_t)(((cr * s_common.cd_vol[1]) >> 15) * s_cdGain);
+				sumL += cl;
+				sumR += cr;
+				if (s_common.cd_reverb)
+				{
+					revL += cl;
+					revR += cr;
+				}
+			}
+			else if (s_cdHadData)
+			{
+				s_cdHadData = 0;
+				s_cdStarved++;
+			}
+		}
+	}
+
+	int32_t wl, wr;
+	SPUAL_Reverb_Sample(revL, revR, &wl, &wr);
+	sumL += wl;
+	sumR += wr;
+
+	out[0] = (int16_t)SPUAL_Clamp16((SPUAL_Clamp16(sumL) * s_common.mvol_cur[0]) >> 15);
+	out[1] = (int16_t)SPUAL_Clamp16((SPUAL_Clamp16(sumR) * s_common.mvol_cur[1]) >> 15);
+	for (int c = 0; c < 2; c++)
+		if (s_common.mvol_sweep_on[c])
+			SPUAL_Sweep_Tick(&s_common.mvol_sweep[c], &s_common.mvol_cur[c]);
+}
+
+// ─── Output sinks: capture ring, speculation buffer, device feed ───
+
+/* Capture ring (stereo s16 @ 44100) a recorder or a dump drains. Indices
+ * and counts are in stereo frames. */
 #define SPUAL_CAP_FRAMES (44100)        /* ~1 s of slack */
 static int16_t   s_capRing[SPUAL_CAP_FRAMES * 2];
 static int       s_capHead = 0, s_capTail = 0, s_capCount = 0;
 static SDL_Mutex* s_capMutex = NULL;
 static unsigned long long s_capProduced = 0, s_capDropped = 0;
-/* SPU main volume (SPU_COMMON_MVOLL/R). Hardware applies it to the summed
- * mix -- voices and CD/XA input alike -- after per-voice volumes. PsyCross
- * renders each voice as its own OpenAL source, so it is folded into every
- * voice's gain instead. Spyro drives both channels together; a scalar is
- * exact for that and keeps it independent of the panning path. */
-static float s_spuMasterGain = 1.0f;
+static int s_capEnabled = 0;
 
-extern "C" void PsyX_SPUAL_SetMasterVolume(float linear_gain)
+static int16_t* s_specBuf = NULL;       // frames rendered while speculating
+static int s_specCount = 0, s_specCap = 0;
+
+/** @brief Hand rendered frames to the capture ring (when enabled) and the device feed; a muted SPU hands silence. */
+static void SPUAL_Dispatch(int16_t* frames, int n)
 {
-	if (linear_gain < 0.0f) linear_gain = 0.0f;
-	s_spuMasterGain = linear_gain;
-}
-
-extern "C" float PsyX_SPUAL_GetMasterVolume(void)
-{
-	return s_spuMasterGain;
-}
-
-ALuint		g_ALEffectSlots[2];
-int			g_currEffectSlotIdx = 0;
-ALuint		g_nAlReverbEffect = 0;
-int			g_enableSPUReverb = 0;
-int			g_ALEffectsSupported = 0;
-
-#ifndef __EMSCRIPTEN__
-
-LPALGENEFFECTS alGenEffects = NULL;
-LPALDELETEEFFECTS alDeleteEffects = NULL;
-LPALEFFECTI alEffecti = NULL;
-LPALEFFECTF alEffectf = NULL;
-LPALGENAUXILIARYEFFECTSLOTS alGenAuxiliaryEffectSlots = NULL;
-LPALDELETEAUXILIARYEFFECTSLOTS alDeleteAuxiliaryEffectSlots = NULL;
-LPALAUXILIARYEFFECTSLOTI alAuxiliaryEffectSloti = NULL;
-
-#endif // __EMSCRIPTEN__
-
-static void InitOpenAlEffects()
-{
-	g_ALEffectsSupported = 0;
-#ifndef __EMSCRIPTEN__
-	if (!alcIsExtensionPresent(g_ALCdevice, ALC_EXT_EFX_NAME))
+	if (n <= 0) return;
+	if (g_SPUMuted)
+		memset(frames, 0, (size_t)n * 2 * sizeof(int16_t));
+	if (s_capEnabled && s_capMutex)
 	{
-		eprintf("PSX SPU effects are NOT supported!\n");
-		return;
+		SDL_LockMutex(s_capMutex);
+		for (int f = 0; f < n; f++)
+		{
+			if (s_capCount >= SPUAL_CAP_FRAMES)
+			{
+				/* Ring full (consumer behind): drop the oldest. */
+				s_capTail = (s_capTail + 1) % SPUAL_CAP_FRAMES;
+				s_capCount--;
+				s_capDropped++;
+			}
+			s_capRing[s_capHead * 2 + 0] = frames[f * 2 + 0];
+			s_capRing[s_capHead * 2 + 1] = frames[f * 2 + 1];
+			s_capHead = (s_capHead + 1) % SPUAL_CAP_FRAMES;
+			s_capCount++;
+			s_capProduced++;
+		}
+		SDL_UnlockMutex(s_capMutex);
 	}
-
-	alGenEffects = (LPALGENEFFECTS)alGetProcAddress("alGenEffects");
-	alDeleteEffects = (LPALDELETEEFFECTS)alGetProcAddress("alDeleteEffects");
-	alEffecti = (LPALEFFECTI)alGetProcAddress("alEffecti");
-	alEffectf = (LPALEFFECTF)alGetProcAddress("alEffectf");
-	alGenAuxiliaryEffectSlots = (LPALGENAUXILIARYEFFECTSLOTS)alGetProcAddress("alGenAuxiliaryEffectSlots");
-	alDeleteAuxiliaryEffectSlots = (LPALDELETEAUXILIARYEFFECTSLOTS)alGetProcAddress("alDeleteAuxiliaryEffectSlots");
-	alAuxiliaryEffectSloti = (LPALAUXILIARYEFFECTSLOTI)alGetProcAddress("alAuxiliaryEffectSloti");
-
-	int max_sends = 0;
-	alcGetIntegerv(g_ALCdevice, ALC_MAX_AUXILIARY_SENDS, 1, &max_sends);
-
-	// make reverb effect slot
-	g_currEffectSlotIdx = 0;
-	alGenAuxiliaryEffectSlots(1, g_ALEffectSlots);
-
-	// make reverb effect
-	alGenEffects(1, &g_nAlReverbEffect);
-	alEffecti(g_nAlReverbEffect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
-
-	// setup defaults of effect
-	alEffectf(g_nAlReverbEffect, AL_REVERB_GAIN, 0.45f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_GAINHF, 0.25f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_DECAY_TIME, 2.0f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_DECAY_HFRATIO, 0.9f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_REFLECTIONS_DELAY, 0.08f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_REFLECTIONS_GAIN, 0.2f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_DIFFUSION, 0.9f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_DENSITY, 0.1f);
-	alEffectf(g_nAlReverbEffect, AL_REVERB_AIR_ABSORPTION_GAINHF, 0.1f);
-
-	g_ALEffectsSupported = 1;
-
-	eprintf("PSX SPU effects are supported and initialized\n");
-
-	alAuxiliaryEffectSloti(g_ALEffectSlots[g_currEffectSlotIdx], AL_EFFECTSLOT_EFFECT, g_nAlReverbEffect);
-#endif // __EMSCRIPTEN__
+	PsyX_SPUFeed_Push(frames, n);
 }
+
+/** @brief Render `samples` output samples (44.1 kHz): every voice's head, envelope and sound, the CD input, reverb and main volume.
+ *
+ * The frames go to the capture ring and the device feed, or to the
+ * speculation buffer while the host speculates (PsyX_SPUAL_Speculate).
+ * @param samples Output samples to run. */
+void PsyX_SPUAL_TickEnvelope(int samples)
+{
+	if (samples <= 0 || !g_SpuMutex) return;
+	int16_t chunk[1024 * 2];
+	SDL_LockMutex(g_SpuMutex);
+	while (samples > 0)
+	{
+		const int n = samples > 1024 ? 1024 : samples;
+		for (int s = 0; s < n; s++)
+			SPUAL_RenderSample(chunk + s * 2);
+		if (s_speculating)
+		{
+			if (s_specCount + n > s_specCap)
+			{
+				const int cap = (s_specCount + n) * 2;
+				int16_t* grown = (int16_t*)realloc(s_specBuf, (size_t)cap * 2 * sizeof(int16_t));
+				if (grown) { s_specBuf = grown; s_specCap = cap; }
+			}
+			if (s_specCount + n <= s_specCap)
+			{
+				memcpy(s_specBuf + s_specCount * 2, chunk, (size_t)n * 2 * sizeof(int16_t));
+				s_specCount += n;
+			}
+		}
+		else
+			SPUAL_Dispatch(chunk, n);
+		samples -= n;
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+	if (!s_speculating)
+		PsyX_SPUFeed_Pump();
+}
+
+extern "C" void PsyX_SPUAL_Speculate(int on, int commit)
+{
+	if (!g_SpuMutex) { s_speculating = on ? 1 : 0; return; }
+	SDL_LockMutex(g_SpuMutex);
+	if (on)
+	{
+		s_speculating = 1;
+		s_specCount = 0;
+		s_specSave.tail = s_cdTail;
+		s_specSave.clears = s_cdClears;
+		s_cdSpecRead = 0;
+		s_specSave.consumed = s_cdConsumed;
+		s_specSave.starved = s_cdStarved;
+		s_specSave.had_data = s_cdHadData;
+		memcpy(s_specSave.orphans, s_orphans, sizeof(s_orphans));
+		s_specSave.orphan_next = s_orphanNext;
+	}
+	else if (s_speculating)
+	{
+		s_speculating = 0;
+		if (commit)
+			SPUAL_Dispatch(s_specBuf, s_specCount);
+		else
+		{
+			if (s_cdClears == s_specSave.clears)
+			{
+				s_cdTail = s_specSave.tail;
+				s_cdCount += s_cdSpecRead;
+				s_cdConsumed = s_specSave.consumed;
+				s_cdStarved = s_specSave.starved;
+				s_cdHadData = s_specSave.had_data;
+			}
+			memcpy(s_orphans, s_specSave.orphans, sizeof(s_orphans));
+			s_orphanNext = s_specSave.orphan_next;
+		}
+		s_cdSpecRead = 0;
+		s_specCount = 0;
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+extern "C" int PsyX_SPUAL_Speculating(void)
+{
+	return s_speculating;
+}
+
+extern "C" void PsyX_SPUAL_SetCapture(int on)
+{
+	if (!s_capMutex) s_capMutex = SDL_CreateMutex();
+	SDL_LockMutex(s_capMutex);
+	s_capEnabled = on ? 1 : 0;
+	s_capHead = s_capTail = s_capCount = 0;
+	SDL_UnlockMutex(s_capMutex);
+}
+
+/* Drain up to max_frames mixed stereo s16 frames into `out` (interleaved
+ * L,R). Returns the number of stereo frames written; 0 while capture is off. */
+extern "C" int PsyX_SPUAL_CaptureDrain(int16_t* out, int max_frames)
+{
+	if (!s_capEnabled || !s_capMutex || !out || max_frames <= 0)
+		return 0;
+	int drained = 0;
+	SDL_LockMutex(s_capMutex);
+	while (drained < max_frames && s_capCount > 0)
+	{
+		out[drained * 2 + 0] = s_capRing[s_capTail * 2 + 0];
+		out[drained * 2 + 1] = s_capRing[s_capTail * 2 + 1];
+		s_capTail = (s_capTail + 1) % SPUAL_CAP_FRAMES;
+		s_capCount--;
+		drained++;
+	}
+	SDL_UnlockMutex(s_capMutex);
+	return drained;
+}
+
+/* Zero the ring accounting. The host calls this when it discards the
+ * pre-roll backlog at encoder start: frames dropped before the recording
+ * begins are expected, and counting them would mask the drops that corrupt
+ * a stream. */
+extern "C" void PsyX_SPUAL_CaptureResetStats(void)
+{
+	s_capProduced = 0;
+	s_capDropped = 0;
+}
+
+extern "C" void PsyX_SPUAL_CaptureStats(unsigned long long* produced,
+                                        unsigned long long* dropped)
+{
+	if (produced) *produced = s_capProduced;
+	if (dropped)  *dropped  = s_capDropped;
+}
+
+/* 1 while the capture ring is enabled (the host drains it), else 0. */
+extern "C" int PsyX_SPUAL_CaptureActive(void)
+{
+	return s_capEnabled;
+}
+
+extern "C" unsigned long long PsyX_SPUAL_ReverbTicks(void)
+{
+	return s_reverbTicks;
+}
+
+// ─── Device and lifetime ───────────────────────────────────────────
 
 int PsyX_SPUAL_InitSound()
 {
 	if (!g_SpuMutex)
 		g_SpuMutex = SDL_CreateMutex();
+	if (!s_capMutex)
+		s_capMutex = SDL_CreateMutex();
 
 	if (!g_spuInit)
-		memset(&s_SpuMemory, 0, sizeof(s_SpuMemory));
-
-	g_spuInit = 1;
-
-	int numDevices, alErr, i;
-	const char* devices;
-	const char* devStrptr;
-
-	// out_channel_formats snd_outputchannels
-	static int al_context_params[] =
 	{
-		ALC_FREQUENCY, 44100,
-#ifndef __EMSCRIPTEN__
-		ALC_MAX_AUXILIARY_SENDS, 2,
-#endif
-		0
-	};
+		memset(&s_SpuMemory, 0, sizeof(s_SpuMemory));
+		memset(g_SpuVoices, 0, sizeof(g_SpuVoices));
+		for (int i = 0; i < s_spuVoiceCount; i++)
+			g_SpuVoices[i].attr.voice = SPU_VOICECH(i);
+		SPUAL_Common_Reset();
+	}
+	g_spuInit = 1;
 
 	if (g_ALCdevice)
 		return 1;
 
-	/* Capture mode: open a loopback device first. It works without a real
-	 * output device (e.g. headless), so it is tried before the normal
-	 * enumeration/open path below. */
-	if (g_psyx_audioCaptureMode)
-	{
-		s_alcLoopbackOpenDeviceSOFT = (LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(NULL, "alcLoopbackOpenDeviceSOFT");
-		s_alcRenderSamplesSOFT      = (LPALCRENDERSAMPLESSOFT)alcGetProcAddress(NULL, "alcRenderSamplesSOFT");
-		if (s_alcLoopbackOpenDeviceSOFT && s_alcRenderSamplesSOFT)
-		{
-			g_ALCdevice = s_alcLoopbackOpenDeviceSOFT(NULL);
-			if (g_ALCdevice)
-			{
-				s_alLoopback = 1;
-				if (!s_capMutex) s_capMutex = SDL_CreateMutex();
-				s_capHead = s_capTail = s_capCount = 0;
-				eprintinfo("audio capture: OpenAL loopback active (44100/stereo/s16)\n");
-			}
-		}
-		if (!s_alLoopback)
-			eprinterr("audio capture: ALC_EXT_loopback unavailable; recording will have no audio\n");
-	}
+	PsyX_XA_Init();
 
-	numDevices = 0;
-
-	// Init openAL
-	// check devices list
-
-	devStrptr = alcGetString(NULL, ALC_DEVICE_SPECIFIER);
-	devices = devStrptr;
-
-	// go through device list (each device terminated with a single NULL, list terminated with double NULL)
-	while ((*devStrptr) != '\0')
+	/* The SPU runs without a device: the render advances the guest-visible
+	 * state and serves the capture ring either way. The device carries the
+	 * render through one streaming source (PsyX_SPUFeed) and the host's own
+	 * sources (music override, mod sounds) beside it. */
+	int numDevices = 0;
+	const char* devStrptr = alcGetString(NULL, ALC_DEVICE_SPECIFIER);
+	while (devStrptr && *devStrptr)
 	{
 		eprintinfo("found sound device: %s\n", devStrptr);
 		devStrptr += strlen(devStrptr) + 1;
 		numDevices++;
 	}
-
-	/* Loopback mode already holds a device; don't require enumerated output
-	 * devices (headless has none). */
-	if (!g_ALCdevice && numDevices == 0)
+	if (numDevices == 0)
 		return 0;
 
-	if (!g_ALCdevice)
-		g_ALCdevice = alcOpenDevice(NULL);
-
-	alErr = AL_NO_ERROR;
-
+	g_ALCdevice = alcOpenDevice(NULL);
 	if (!g_ALCdevice)
 	{
-		alErr = alcGetError(NULL);
-		eprinterr("alcOpenDevice: NULL DEVICE error: %s\n", getALCErrorString(alErr));
+		eprinterr("alcOpenDevice: NULL DEVICE error: %s\n", getALCErrorString(alcGetError(NULL)));
 		return 0;
 	}
 
-	/* Loopback contexts must pin the render format we'll pull samples in. */
-	static int al_loopback_params[] =
-	{
-		ALC_FREQUENCY, 44100,
-		ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
-		ALC_FORMAT_TYPE_SOFT, ALC_SHORT_SOFT,
-#ifndef __EMSCRIPTEN__
-		ALC_MAX_AUXILIARY_SENDS, 2,
-#endif
-		0
-	};
-#ifndef __EMSCRIPTEN__
-	g_ALCcontext = alcCreateContext(g_ALCdevice, s_alLoopback ? al_loopback_params : al_context_params);
-#else
-	g_ALCcontext = alcCreateContext(g_ALCdevice, NULL);
-#endif
-
-	alErr = alcGetError(g_ALCdevice);
-	if (alErr != AL_NO_ERROR)
+	static int al_context_params[] = { ALC_FREQUENCY, 44100, 0 };
+	g_ALCcontext = alcCreateContext(g_ALCdevice, al_context_params);
+	int alErr = alcGetError(g_ALCdevice);
+	if (alErr != AL_NO_ERROR || !g_ALCcontext)
 	{
 		eprinterr("alcCreateContext error: %s\n", getALCErrorString(alErr));
 		return 0;
 	}
-
 	alcMakeContextCurrent(g_ALCcontext);
-
 	alErr = alcGetError(g_ALCdevice);
 	if (alErr != AL_NO_ERROR)
 	{
 		eprinterr("alcMakeContextCurrent error: %s\n", getALCErrorString(alErr));
 		return 0;
 	}
-
-	// Setup defaults
 	alListenerf(AL_GAIN, 1.0f);
 	alDistanceModel(AL_NONE);
 
-	/* Loopback mode best-effort live monitor: loopback OpenAL does not
-	 * auto-play, so feed the rendered mix to an SDL output stream for live
-	 * sound while recording. Headless / no device -> capture-only (silent
-	 * to speakers, still recorded). */
-	if (s_alLoopback)
-	{
-		if (SDL_InitSubSystem(SDL_INIT_AUDIO))
-		{
-			SDL_AudioSpec spec;
-			spec.format = SDL_AUDIO_S16;
-			spec.channels = 2;
-			spec.freq = 44100;
-			s_capPlayback = SDL_OpenAudioDeviceStream(
-				SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-			if (s_capPlayback)
-				SDL_ResumeAudioStreamDevice(s_capPlayback);
-			else
-				eprintinfo("audio capture: no output device for live monitor (capture-only)\n");
-		}
-	}
-
-	// create channels
-	for (i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* voice = &g_SpuVoices[i];
-		memset(voice, 0, sizeof(SPUALVoice));
-
-		alGenSources(1, &voice->alSource);
-		alGenBuffers(1, &voice->alBuffer);
-#ifdef AL_SOFT_source_resampler
-		alSourcei(voice->alSource, AL_SOURCE_RESAMPLER_SOFT, 2);	// Use cubic resampler
-#endif
-		alSourcei(voice->alSource, AL_SOURCE_RELATIVE, AL_TRUE);
-	}
-	SPUAL_OrphansInit();
-
-
-	InitOpenAlEffects();
-
-	PsyX_XA_Init();
-
+	PsyX_SPUFeed_Open();
 	return 1;
 }
 
 void PsyX_SPUAL_ShutdownSound()
 {
 	g_spuInit = 0;
-
-#ifndef __EMSCRIPTEN__
+	PsyX_SPUFeed_Close();
 	if (!g_ALCcontext)
 		return;
-
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* voice = &g_SpuVoices[i];
-		alDeleteSources(1, &voice->alSource);
-		alDeleteBuffers(1, &voice->alBuffer);
-	}
-
-	if (g_ALEffectsSupported)
-	{
-		alDeleteEffects(1, &g_nAlReverbEffect);
-		g_ALEffectsSupported = AL_NONE;
-		alDeleteAuxiliaryEffectSlots(1, g_ALEffectSlots);
-	}
-
+	alcMakeContextCurrent(NULL);
 	alcDestroyContext(g_ALCcontext);
 	alcCloseDevice(g_ALCdevice);
-
 	g_ALCcontext = NULL;
 	g_ALCdevice = NULL;
-
-	/* Tear down loopback capture (the recorder is flushed separately by the
-	 * host before this runs). */
-	if (s_capPlayback)
-	{
-		SDL_DestroyAudioStream(s_capPlayback);
-		s_capPlayback = NULL;
-	}
-	s_alLoopback = 0;
-	s_capHead = s_capTail = s_capCount = 0;
-#endif // __EMSCRIPTEN__
 }
 
 //--------------------------------------------------------------------------------
@@ -1146,11 +1651,16 @@ u_int PsyX_SPUAL_SetTransferStartAddr(u_int addr)
 	return 1;
 }
 
+/** @brief Copy `size` bytes into SPU RAM at the transfer address and advance it past them.
+ *
+ * The bytes are what every voice reads from the next sample on; no voice
+ * moves. Running voices whose decode window the bytes meet have the window
+ * re-derived for the instrument.
+ * @param addr Source bytes.
+ * @param size Byte count.
+ * @return size. */
 u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 {
-	//if (0x7EFF0 < size)
-	//	size = 0x7EFF0;
-
 	volatile int wptr_ofs = s_SpuMemory.writeptr - s_SpuMemory.samplemem;
 
 	if (wptr_ofs + size > SPU_REALMEMSIZE)
@@ -1159,48 +1669,22 @@ u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 	}
 	assert(size > 0 && wptr_ofs + size < SPU_MEMSIZE);
 
-	// simply copy to the writeptr
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
 	memcpy(s_SpuMemory.writeptr, addr, size);
 	/* The transfer address advances past the bytes moved, as the SPU's
 	 * does: consecutive writes after one SpuSetTransferStartAddr land one
 	 * after another. */
 	s_SpuMemory.writeptr += size;
-	SPUAL_ResyncVoicesFor((uint32_t)wptr_ofs, (uint32_t)wptr_ofs + size);
-
-#if 0 // BANK TEST
+	const uint32_t lo = (uint32_t)wptr_ofs, hi = (uint32_t)wptr_ofs + size;
+	for (int i = 0; i < s_spuVoiceCount; i++)
 	{
-		static short waveBuffer[SPU_MEMSIZE];
-
-		ALuint alSource;
-		ALuint alBuffer;
-
-		alGenSources(1, &alSource);
-		alGenBuffers(1, &alBuffer);
-
-		int loopStart = 0, loopLen = 0;
-		int count = decodeSound(addr, size, waveBuffer, &loopStart, &loopLen);
-
-		// update AL buffer
-		alBufferData(alBuffer, AL_FORMAT_MONO16, waveBuffer, count * sizeof(short), 11000);
-
-		// set the buffer
-		alSourcei(alSource, AL_BUFFER, alBuffer);
-		alSourcef(alSource, AL_GAIN, 1.0f);// TODO: panning
-		alSourcef(alSource, AL_PITCH, 1);
-
-		alSourcePlay(alSource);
-		int status;
-		do
-		{
-			alGetSourcei(alSource, AL_SOURCE_STATE, &status);
-		} while (status == AL_PLAYING);
-
-		alSourceStop(alSource);
-
-		alDeleteSources(1, &alSource);
-		alDeleteBuffers(1, &alBuffer);
+		SPUALVoice* v = &g_SpuVoices[i];
+		if (v->adsr_phase == PSYX_SPU_ENV_OFF || v->decode_hi <= v->decode_lo ||
+		    hi <= v->decode_lo || lo >= v->decode_hi)
+			continue;
+		SPUAL_Voice_SetWindow(v);
 	}
-#endif
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
 
 	return size;
 }
@@ -1215,12 +1699,481 @@ u_int PsyX_SPUAL_Read(u_char* addr, u_int size)
 	}
 	assert(size > 0 && rptr_ofs + size < SPU_MEMSIZE);
 
-	// simply copy to the writeptr
 	memcpy(addr, s_SpuMemory.writeptr, size);
 	s_SpuMemory.writeptr += size;
 
 	return size;
 }
+
+extern "C" const u_char* PsyX_SPUAL_MemPtr(unsigned int* size_out)
+{
+	if (size_out) *size_out = SPU_REALMEMSIZE;
+	return s_SpuMemory.samplemem;
+}
+
+
+// ─── Register interface ────────────────────────────────────────────
+
+/** @brief Report one voice's guest head for an instrument.
+ *
+ * The head is the live block address and pitch counter; `dec` counts the
+ * decoder samples stepped since key-on. There is no per-voice device
+ * source: al_state is 0 and al_offset -1. Nothing is changed.
+ * @param voice Voice index, 0-23.
+ * @param out Receives the fields when the voice's envelope runs.
+ * @return 1 when the voice's envelope runs or a key-on is pending, else 0. */
+extern "C" int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out)
+{
+	if (!g_spuInit || !out || voice < 0 || voice >= s_spuVoiceCount)
+		return 0;
+	SDL_LockMutex(g_SpuMutex);
+	const SPUALVoice* v = &g_SpuVoices[voice];
+	const int on = v->adsr_phase != PSYX_SPU_ENV_OFF || v->key_on_pending;
+	if (on)
+	{
+		out->addr = v->attr.addr;
+		out->loop_addr = v->attr.loop_addr;
+		out->pitch = v->attr.pitch;
+		out->decode_lo = v->decode_lo;
+		out->decode_hi = v->decode_hi;
+		out->dec = (long long)(v->consumed_dec_fp / 4096);
+		out->head = 1;
+		out->head_block = v->cur_addr;
+		out->head_in_block = v->counter >> 12;
+		out->key_on_pending = v->key_on_pending;
+		out->al_state = 0;
+		out->al_offset = -1;
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+	return on;
+}
+
+/** @brief Mute or unmute the SPU's output: a muted SPU renders and advances as before and hands silence to the feed and the capture ring.
+ * @param on_off 1 mutes.
+ * @return The previous state. */
+int PsyX_SPUAL_SetMute(int on_off)
+{
+	int old_state = g_SPUMuted;
+	g_SPUMuted = on_off;
+	if (on_off)
+		PsyX_SPUAL_StopOrphans();
+	return old_state;
+}
+
+void PsyX_SPUAL_GetVoiceVolume(int vNum, short* volL, short* volR)
+{
+	if (volL)
+		*volL = g_SpuVoices[vNum].attr.volume.left;
+
+	if (volR)
+		*volR = g_SpuVoices[vNum].attr.volume.right;
+}
+
+void PsyX_SPUAL_GetVoicePitch(int vNum, u_short* pitch)
+{
+	*pitch = g_SpuVoices[vNum].attr.pitch;
+}
+
+/** @brief Pack the ADSR fields of an SpuVoiceAttr (ar/dr/sr/rr/sl and the a/s/r modes, or raw adsr1/adsr2) into the voice's ADSR1/ADSR2 register words.
+ * @param voice The voice.
+ * @param a The attribute set. */
+static void SPUAL_PackADSR(SPUALVoice* voice, const SpuVoiceAttr* a)
+{
+	if (a->mask & SPU_VOICE_ADSR_ADSR1) voice->adsr1 = a->adsr1;
+	if (a->mask & SPU_VOICE_ADSR_ADSR2) voice->adsr2 = a->adsr2;
+
+	// Attack: only the rate is configurable per-field; SPU_VOICE_ADSR_AMODE
+	// chooses linear vs exponential.
+	if (a->mask & SPU_VOICE_ADSR_AR)
+	{
+		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0x7F << 8))
+		                    | ((a->ar & 0x7F) << 8));
+	}
+	if (a->mask & SPU_VOICE_ADSR_AMODE)
+	{
+		bool exp = (a->a_mode == SPU_VOICE_EXPIncN || a->a_mode == SPU_VOICE_EXPIncR);
+		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(1u << 15))
+		                    | ((exp ? 1u : 0u) << 15));
+	}
+	if (a->mask & SPU_VOICE_ADSR_DR)
+	{
+		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0xF << 4))
+		                    | ((a->dr & 0xF) << 4));
+	}
+	if (a->mask & SPU_VOICE_ADSR_SL)
+	{
+		voice->adsr1 = (uint16_t)((voice->adsr1 & ~0xF)
+		                    | (a->sl & 0xF));
+	}
+	if (a->mask & SPU_VOICE_ADSR_SR)
+	{
+		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(0x7F << 6))
+		                    | ((a->sr & 0x7F) << 6));
+	}
+	if (a->mask & SPU_VOICE_ADSR_SMODE)
+	{
+		bool dec = (a->s_mode == SPU_VOICE_LINEARDecN || a->s_mode == SPU_VOICE_LINEARDecR ||
+		            a->s_mode == SPU_VOICE_EXPDecN    || a->s_mode == SPU_VOICE_EXPDecR);
+		bool exp = (a->s_mode == SPU_VOICE_EXPIncN || a->s_mode == SPU_VOICE_EXPIncR ||
+		            a->s_mode == SPU_VOICE_EXPDecN || a->s_mode == SPU_VOICE_EXPDecR);
+		voice->adsr2 = (uint16_t)((voice->adsr2 & ~((1u << 14) | (1u << 15)))
+		                    | ((dec ? 1u : 0u) << 14)
+		                    | ((exp ? 1u : 0u) << 15));
+	}
+	if (a->mask & SPU_VOICE_ADSR_RR)
+	{
+		voice->adsr2 = (uint16_t)((voice->adsr2 & ~0x1F)
+		                    | (a->rr & 0x1F));
+	}
+	if (a->mask & SPU_VOICE_ADSR_RMODE)
+	{
+		bool exp = (a->r_mode == SPU_VOICE_EXPDec || a->r_mode == SPU_VOICE_EXPDecR ||
+		            a->r_mode == SPU_VOICE_EXPDecN);
+		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(1u << 5))
+		                    | ((exp ? 1u : 0u) << 5));
+	}
+}
+
+/** @brief Write the attribute set's fields to the voices it names: ADSR, start address, repeat address (LSAX), volumes and pitch.
+ *
+ * A repeat-address write to a running voice moves where its head goes at
+ * the next END with REPEAT; the decode window is re-derived. Volume fields
+ * load the volume registers in the mode the attribute names. NOTE and
+ * SAMPLE_NOTE are not modelled.
+ * @param psxAttrib The attribute set. */
+void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
+{
+	if (!g_spuInit)
+		return;
+
+	SDL_LockMutex(g_SpuMutex);
+
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		if ((psxAttrib->voice & SPU_VOICECH(i)) == 0)
+			continue;
+
+		SPUALVoice* voice = &g_SpuVoices[i];
+		SPUAL_PackADSR(voice, psxAttrib);
+
+		if (psxAttrib->mask & SPU_VOICE_WDSA)
+			voice->attr.addr = psxAttrib->addr;
+		if (psxAttrib->mask & SPU_VOICE_LSAX)
+		{
+			voice->attr.loop_addr = psxAttrib->loop_addr;
+			if (voice->adsr_phase != PSYX_SPU_ENV_OFF)
+				SPUAL_Voice_SetWindow(voice);
+		}
+		if (psxAttrib->mask & SPU_VOICE_VOLL)
+		{
+			voice->attr.volume.left = psxAttrib->volume.left;
+			const int mode = (psxAttrib->mask & SPU_VOICE_VOLMODEL) ? psxAttrib->volmode.left : 0;
+			voice->vol_reg[0] = SPUAL_Volume_Register(psxAttrib->volume.left, mode);
+			SPUAL_Sweep_Load(voice->vol_reg[0], &voice->vol_cur[0], &voice->vol_sweep_on[0], &voice->vol_sweep[0]);
+		}
+		if (psxAttrib->mask & SPU_VOICE_VOLR)
+		{
+			voice->attr.volume.right = psxAttrib->volume.right;
+			const int mode = (psxAttrib->mask & SPU_VOICE_VOLMODER) ? psxAttrib->volmode.right : 0;
+			voice->vol_reg[1] = SPUAL_Volume_Register(psxAttrib->volume.right, mode);
+			SPUAL_Sweep_Load(voice->vol_reg[1], &voice->vol_cur[1], &voice->vol_sweep_on[1], &voice->vol_sweep[1]);
+		}
+		if (psxAttrib->mask & SPU_VOICE_PITCH)
+			voice->attr.pitch = psxAttrib->pitch;
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+/** @brief Key the voices of `voice_bit` on or off.
+ *
+ * A key-on latches until the next output sample (SPUAL_Voice_KeyOn) and,
+ * unless the SPU is muted, consults the sample override at the write. A
+ * key-off written behind a pending key-on applies the key-on first, then
+ * starts the release.
+ * @param on_off SPU_ON or SPU_OFF.
+ * @param voice_bit Voice mask. */
+void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
+{
+	if (!g_spuInit)
+		return;
+
+	SDL_LockMutex(g_SpuMutex);
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		if ((voice_bit & SPU_VOICECH(i)) == 0)
+			continue;
+
+		SPUALVoice* voice = &g_SpuVoices[i];
+		if (on_off)
+		{
+			voice->keyed_on = 1;
+			voice->key_on_pending = 1;
+			if (!g_SPUMuted)
+				SPUAL_Override_Consult(i);
+			else
+				s_pendingOverride[i] = 0;
+		}
+		else
+		{
+			if (voice->key_on_pending)
+				SPUAL_Voice_KeyOn(voice);
+			voice->keyed_on = 0;
+			SPUAL_Voice_EnvKeyOff(voice);
+		}
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+// Map ADSR phase + keyed_on to PSX libspu key-status return code.
+// Spyro's spu.c (and many other games) polls this to detect natural
+// sample completion and free voice slots; without correct mapping
+// the 24-voice pool leaks and subsequent sounds drop.
+//   SPU_OFF        = 0  key-off, env-off  (idle / never keyed)
+//   SPU_ON         = 1  key-on,  env-on   (playing)
+//   SPU_OFF_ENV_ON = 2  key-off, env-on   (release fade in progress)
+//   SPU_ON_ENV_OFF = 3  key-on,  env-off  (= SPU_RESET; finished while keyed)
+static int SPUAL_VoiceKeyStatus(const SPUALVoice* v)
+{
+	if (v->key_on_pending)
+		return SPU_ON;
+	const uint8_t phase = v->adsr_phase;
+	if (phase == PSYX_SPU_ENV_OFF)
+		return v->keyed_on ? SPU_ON_ENV_OFF : SPU_OFF;
+	if (phase == PSYX_SPU_ENV_RELEASE)
+		return SPU_OFF_ENV_ON;
+	return SPU_ON;
+}
+
+int PsyX_SPUAL_GetKeyStatus(u_int voice_bit)
+{
+	int result = SPU_OFF;
+	SDL_LockMutex(g_SpuMutex);
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		if (voice_bit != SPU_VOICECH(i))
+			continue;
+		result = SPUAL_VoiceKeyStatus(&g_SpuVoices[i]);
+		break;
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+	return result;
+}
+
+void PsyX_SPUAL_GetAllKeysStatus(char* status)
+{
+	SDL_LockMutex(g_SpuMutex);
+	for (int i = 0; i < s_spuVoiceCount; i++)
+		status[i] = (char)SPUAL_VoiceKeyStatus(&g_SpuVoices[i]);
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+// Envelope level (the voice's ENVX register) of voice `voice`, with its
+// software key flag (set by SetKey on, cleared by SetKey off) in
+// *keyed_on. libspu's key status is computed from these two. 0 with
+// *keyed_on 0 for a voice index out of range.
+extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
+{
+	*keyed_on = 0;
+	if (voice < 0 || voice >= s_spuVoiceCount)
+		return 0;
+	SDL_LockMutex(g_SpuMutex);
+	const SPUALVoice* v = &g_SpuVoices[voice];
+	*keyed_on = v->keyed_on ? 1 : 0;
+	const int envx = v->adsr_volume;
+	SDL_UnlockMutex(g_SpuMutex);
+	return envx;
+}
+
+/** @brief Apply an SpuCommonAttr: main volume (with its mode), reverb output volume, CD input volume, CD input and CD reverb enables.
+ *
+ * The external-input fields are not modelled (no external input exists).
+ * @param attr The attribute set. */
+extern "C" void PsyX_SPUAL_SetCommonAttr(const SpuCommonAttr* attr)
+{
+	if (!attr || !g_SpuMutex) return;
+	SDL_LockMutex(g_SpuMutex);
+	if (attr->mask & SPU_COMMON_MVOLL)
+	{
+		const int mode = (attr->mask & SPU_COMMON_MVOLMODEL) ? attr->mvolmode.left : 0;
+		s_common.mvol_reg[0] = SPUAL_Volume_Register(attr->mvol.left, mode);
+		SPUAL_Sweep_Load(s_common.mvol_reg[0], &s_common.mvol_cur[0], &s_common.mvol_sweep_on[0], &s_common.mvol_sweep[0]);
+	}
+	if (attr->mask & SPU_COMMON_MVOLR)
+	{
+		const int mode = (attr->mask & SPU_COMMON_MVOLMODER) ? attr->mvolmode.right : 0;
+		s_common.mvol_reg[1] = SPUAL_Volume_Register(attr->mvol.right, mode);
+		SPUAL_Sweep_Load(s_common.mvol_reg[1], &s_common.mvol_cur[1], &s_common.mvol_sweep_on[1], &s_common.mvol_sweep[1]);
+	}
+	if (attr->mask & SPU_COMMON_CDVOLL) s_common.cd_vol[0] = attr->cd.volume.left;
+	if (attr->mask & SPU_COMMON_CDVOLR) s_common.cd_vol[1] = attr->cd.volume.right;
+	if (attr->mask & SPU_COMMON_CDREV)  s_common.cd_reverb = attr->cd.reverb ? 1 : 0;
+	if (attr->mask & SPU_COMMON_CDMIX)  s_common.cd_enable = attr->cd.mix ? 1 : 0;
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+/** @brief The SPU main volume as a linear gain: the mean of the current left and right levels over 8000h. */
+extern "C" float PsyX_SPUAL_GetMasterVolume(void)
+{
+	return (float)((int32_t)s_common.mvol_cur[0] + s_common.mvol_cur[1]) / 65536.0f;
+}
+
+/** @brief Set the reverb master enable (ATTR bit 7). */
+int PsyX_SPUAL_SetReverb(int on_off)
+{
+	int old_state = s_common.reverb_master;
+	s_common.reverb_master = on_off ? 1 : 0;
+	return old_state;
+}
+
+int PsyX_SPUAL_GetReverbState()
+{
+	return s_common.reverb_master;
+}
+
+/** @brief Set or clear the EON (reverb input) bit of the voices in `voice_bit`. */
+u_int PsyX_SPUAL_SetReverbVoice(int on_off, u_int voice_bit)
+{
+	if (!g_spuInit)
+		return 0;
+	SDL_LockMutex(g_SpuMutex);
+	for (int i = 0; i < s_spuVoiceCount; i++)
+		if (voice_bit & SPU_VOICECH(i))
+			g_SpuVoices[i].reverb = on_off > 0;
+	SDL_UnlockMutex(g_SpuMutex);
+	return PsyX_SPUAL_GetReverbVoice();
+}
+
+u_int PsyX_SPUAL_GetReverbVoice()
+{
+	u_int bits = 0;
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		SPUALVoice* voice = &g_SpuVoices[i];
+		if (voice->reverb)
+			bits |= SPU_KEYCH(i);
+	}
+	return bits;
+}
+
+/** @brief Load the reverb unit's registers: the 32 at 1F801DC0h..1F801DFEh, EVOLL/EVOLR, and ESA (8-byte units), which also sets the buffer address. */
+extern "C" void PsyX_SPUAL_SetReverbRegisters(const unsigned short* regs32, short evol_l, short evol_r,
+                                              unsigned int esa)
+{
+	if (!g_SpuMutex) return;
+	SDL_LockMutex(g_SpuMutex);
+	if (regs32)
+		memcpy(s_common.rev_regs, regs32, sizeof(s_common.rev_regs));
+	s_common.rev_evol[0] = evol_l;
+	s_common.rev_evol[1] = evol_r;
+	s_common.rev_esa = (esa * 8u) & (SPU_REALMEMSIZE - 2);
+	s_common.rev_addr = s_common.rev_esa;
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+/** @brief Set the noise generator's ATTR fields (step 0..3, shift 0..15) and the NON and PMON voice masks. */
+extern "C" void PsyX_SPUAL_SetNoisePitchMod(int noise_step, int noise_shift, unsigned int non_mask,
+                                           unsigned int pmon_mask)
+{
+	if (!g_SpuMutex) return;
+	SDL_LockMutex(g_SpuMutex);
+	s_common.noise_step = (uint8_t)(noise_step & 3);
+	s_common.noise_shift = (uint8_t)(noise_shift & 15);
+	s_common.non = non_mask & 0xFFFFFFu;
+	s_common.pmon = pmon_mask & 0xFFFFFEu;
+	SDL_UnlockMutex(g_SpuMutex);
+}
+
+/* ─── SPU state-export (save states) ──────────────────────────────────────
+ * The whole guest-time SPU: every voice (registers, envelope, head, decoder
+ * history, interpolation samples, volume sweeps, the override position) and
+ * the common block (main volume, CD volume, noise, reverb registers, buffer
+ * address and resampling histories), with the transfer and allocation
+ * cursors. SPU RAM is its own section (PsyX_SPUAL_SnapshotMem). Host data is
+ * not part of it: the CD input frames, the override PCM pool, the ring-out
+ * tails and the output sinks. A restored voice whose override PCM is no
+ * longer pooled plays its stock sample. */
+
+typedef struct
+{
+	uint32_t writeptr_off;   /* s_SpuMemory.writeptr - samplemem */
+	uint32_t malloc_val;     /* s_spuMallocVal bump cursor */
+	SPUALVoice voices[24 /* s_spuVoiceCount */];
+	SPUALCommon common;
+} SPUALState;
+
+extern "C" unsigned int PsyX_SPUAL_StateSize(void)
+{
+	return (unsigned int)sizeof(SPUALState);
+}
+
+extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
+{
+	if (!dst || size != sizeof(SPUALState))
+		return -1;
+	SPUALState* st = (SPUALState*)dst;
+	SDL_LockMutex(g_SpuMutex);
+	st->writeptr_off = s_SpuMemory.writeptr
+	                 ? (uint32_t)(s_SpuMemory.writeptr - s_SpuMemory.samplemem)
+	                 : 0u;
+	st->malloc_val = (uint32_t)s_spuMallocVal;
+	memcpy(st->voices, g_SpuVoices, sizeof(st->voices));
+	memcpy(&st->common, &s_common, sizeof(st->common));
+	SDL_UnlockMutex(g_SpuMutex);
+	return 0;
+}
+
+/** @brief Restore the SPU state; quiet_al=1 (a same-timeline restore such as runahead's) keeps the ring-out tails, else they stop.
+ * @return 0, or -1 on a size mismatch. */
+extern "C" int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
+                                          int quiet_al)
+{
+	if (!src || size != sizeof(SPUALState))
+		return -1;
+	const SPUALState* st = (const SPUALState*)src;
+	SDL_LockMutex(g_SpuMutex);
+	s_SpuMemory.writeptr = s_SpuMemory.samplemem + st->writeptr_off;
+	s_spuMallocVal = (int)st->malloc_val;
+	memcpy(g_SpuVoices, st->voices, sizeof(g_SpuVoices));
+	memcpy(&s_common, &st->common, sizeof(s_common));
+	memset(s_pendingOverride, 0, sizeof(s_pendingOverride));
+	SDL_UnlockMutex(g_SpuMutex);
+	if (!quiet_al)
+		PsyX_SPUAL_StopOrphans();
+	return 0;
+}
+
+extern "C" unsigned int PsyX_SPUAL_MemSize(void)
+{
+	return (unsigned int)SPU_MEMSIZE;
+}
+
+extern "C" int PsyX_SPUAL_SnapshotMem(void* dst, unsigned int size)
+{
+	if (!dst || size != (unsigned int)SPU_MEMSIZE)
+		return -1;
+	SDL_LockMutex(g_SpuMutex);
+	memcpy(dst, s_SpuMemory.samplemem, SPU_MEMSIZE);
+	SDL_UnlockMutex(g_SpuMutex);
+	return 0;
+}
+
+extern "C" int PsyX_SPUAL_RestoreMem(const void* src, unsigned int size)
+{
+	if (!src || size != (unsigned int)SPU_MEMSIZE)
+		return -1;
+	SDL_LockMutex(g_SpuMutex);
+	memcpy(s_SpuMemory.samplemem, src, SPU_MEMSIZE);
+	SDL_UnlockMutex(g_SpuMutex);
+	return 0;
+}
+
+extern "C" int PsyX_SPUAL_RestoreState(const void* src, unsigned int size)
+{
+	return PsyX_SPUAL_RestoreStateEx(src, size, 0);
+}
+
+// ─── Host-side sample tools ────────────────────────────────────────
+
 
 // PSX ADPCM coefficients
 static const float K0[5] = { 0, 0.9375, 1.796875, 1.53125, 1.90625 };
@@ -1375,1019 +2328,4 @@ extern "C" int PsyX_SPUAL_DecodeSample(const u_char* adpcm, int bytes, short* ou
 	if (loop_start) *loop_start = ls;
 	if (loop_len) *loop_len = ll;
 	return n;
-}
-
-static int UpdateVoiceSampleEx(SPUALVoice* voice, int resync);
-static void UpdateVoiceSample(SPUALVoice* voice)
-{
-	UpdateVoiceSampleEx(voice, 0);
-}
-
-/* Decode scratch, grown on demand (guarded by g_SpuMutex like the rest
- * of the voice state). Long one-shots — Spyro 1's intro cutscene
- * soundtrack is a single ~490 KB sample, ~1.7 MB of PCM — exceed any
- * fixed-size buffer worth keeping resident. */
-static short* s_decodeBuf = NULL;
-static int s_decodeBufCap = 0; // in samples (shorts)
-
-/* Walk and decode the voice's sample from SPU RAM into s_decodeBuf. Returns
- * the sample count (0: nothing to decode) and the loop window decodeSound
- * found. Sets the voice's decode window as a side effect. */
-static int SPUAL_DecodeVoice(SPUALVoice* voice, int* loopStart, int* loopLen)
-{
-	*loopStart = 0;
-	*loopLen = 0;
-	/* Size the decode exactly: walk the block flags to the sample's END
-	 * marker first, then decode that window in full. The walk stops at
-	 * the 512 KB of real SPU RAM, the same cap as the voice's window, so
-	 * END-less garbage (uninitialized RAM) is bounded there too. */
-	int avail = SPU_REALMEMSIZE - (int)voice->attr.addr;
-	if (avail < 0) avail = 0;
-	int in_bytes = avail ? SPUAL_SampleByteLength(voice->attr.addr, avail) : 0;
-	int out_samples = (in_bytes / 16) * 28; // 28 samples per 16-byte block
-	if (out_samples > s_decodeBufCap)
-	{
-		short* grown = (short*)realloc(s_decodeBuf, out_samples * sizeof(short));
-		if (!grown)
-			return 0;
-		s_decodeBuf = grown;
-		s_decodeBufCap = out_samples;
-	}
-	if (out_samples == 0)
-		return 0;
-	return decodeSound(s_SpuMemory.samplemem + voice->attr.addr, in_bytes, s_decodeBuf, loopStart, loopLen, 1);
-}
-
-/* Decode the voice's sample from SPU RAM and upload it. resync=1 is the
- * re-sync after a SpuWrite into the window: the override is not consulted
- * (a voice it answered is never re-synced) and the caller restores the
- * play position. Returns the decoded sample count, 0 when nothing was
- * uploaded. */
-static int UpdateVoiceSampleEx(SPUALVoice* voice, int resync)
-{
-	int loopStart, loopLen, count;
-	ALuint alSource, alBuffer;
-
-	//if (!voice->sampledirty)
-	//	return;
-
-	voice->sampledirty = 0;
-	voice->override_active = 0;
-
-	alSource = voice->alSource;
-	alBuffer = voice->alBuffer;
-
-	/* No device (headless without capture): the decode and the override
-	 * consult below still run — the sfx pack's identity and verification
-	 * live there — only the AL upload is skipped. */
-	count = SPUAL_DecodeVoice(voice, &loopStart, &loopLen);
-	if (count == 0)
-		return 0;
-
-	/* Override: the callback answers with PCM at its own rate. The
-	 * buffer rate carries the pitch relationship (the pitch write stays
-	 * attr.pitch/4096); the PCM is cut to the stock sample's wall
-	 * duration so a longer replacement cannot ring past the end the
-	 * guest is told about. Loop verdict: the stock def decides whether
-	 * the voice loops; a replacement that carries its own loop window
-	 * uses it, otherwise the whole buffer loops. */
-	if (s_sampleOverride && !resync)
-	{
-		PsyX_SPUAL_SampleOverride ov;
-		memset(&ov, 0, sizeof ov);
-		int vi = (int)(voice - g_SpuVoices);
-		if (s_sampleOverride(vi, voice->attr.addr, count, loopLen > 0, &ov) &&
-		    ov.pcm && ov.count > 0 && ov.rate > 0)
-		{
-			/* The full file is uploaded; if it outlasts the stock sample the
-			 * game still keys the voice off at the stock end (that tick is
-			 * game state) and the tail rings out on an orphan source. */
-			long long stock_wall = ((long long)count * ov.rate + 44099) / 44100;
-			ov.rings_out = (loopLen == 0 && ov.count > stock_wall) ? 1 : 0;
-			voice->override_rings_out = ov.rings_out;
-			voice->pitch_pinned = ov.flat ? 1 : 0;
-			voice->override_active = 1;
-			int use = ov.count;
-			const short* pcm = ov.pcm;
-			if (alSource == AL_NONE)
-			{
-				if (ov.done) ov.done(&ov);
-				return use;
-			}
-			alSourcei(alSource, AL_BUFFER, 0);
-			alBufferData(alBuffer, AL_FORMAT_MONO16, pcm, use * (int)sizeof(short), (ALsizei)ov.rate);
-			if (loopLen > 0)
-			{
-				if (ov.loop_len > 0 && ov.loop_start >= 0 &&
-				    ov.loop_start + ov.loop_len <= use)
-				{
-					int sampleOffs[] = { ov.loop_start, ov.loop_start + ov.loop_len };
-					alBufferiv(alBuffer, AL_LOOP_POINTS_SOFT, sampleOffs);
-				}
-				alSourcei(alSource, AL_LOOPING, AL_TRUE);
-			}
-			else
-				alSourcei(alSource, AL_LOOPING, AL_FALSE);
-			alSourcei(alSource, AL_BUFFER, alBuffer);
-			/* flat: the file plays at its own rate whatever the game asks;
-			 * the pitch path below skips pinned voices until re-key. */
-			alSourcef(alSource, AL_PITCH, ov.flat ? 1.0f : (float)voice->attr.pitch / 4096.0f);
-			if (ov.done) ov.done(&ov);
-			return use;
-		}
-	}
-	voice->override_rings_out = 0;
-	voice->pitch_pinned = 0;
-
-	if (alSource == AL_NONE)
-		return count;
-
-#if 0	// sample test
-	{
-		ALuint aalSource;
-		ALuint aalBuffer;
-
-		alGenSources(1, &aalSource);
-		alGenBuffers(1, &aalBuffer);
-
-		// update AL buffer
-		alBufferData(aalBuffer, AL_FORMAT_MONO16, s_decodeBuf, count * sizeof(short), 11000);
-
-		// set the buffer
-		alSourcei(aalSource, AL_BUFFER, aalBuffer);
-		alSourcef(aalSource, AL_GAIN, 1.0f);// TODO: panning
-		alSourcef(aalSource, AL_PITCH, 1);
-
-		alSourcePlay(aalSource);
-		int status;
-		do
-		{
-			alGetSourcei(aalSource, AL_SOURCE_STATE, &status);
-		} while (status == AL_PLAYING);
-
-		alSourceStop(aalSource);
-
-		alDeleteSources(1, &aalSource);
-		alDeleteBuffers(1, &aalBuffer);
-	}
-#endif
-
-	alSourcei(alSource, AL_BUFFER, 0);
-	alBufferData(alBuffer, AL_FORMAT_MONO16, s_decodeBuf, count * sizeof(short), 44100);
-
-	if (loopLen > 0)
-	{
-		loopStart += voice->attr.loop_addr - voice->attr.addr;
-
-		if (loopStart - 54 > 0 && loopStart + loopLen <= count)
-		{
-			int sampleOffs[] = { loopStart, loopStart + loopLen };
-			alBufferiv(alBuffer, AL_LOOP_POINTS_SOFT, sampleOffs);
-		}
-
-		alSourcei(alSource, AL_LOOPING, AL_TRUE);
-	}
-	else
-	{
-		//int sampleOffs[] = { 0, 0 };
-		//alBufferiv(alBuffer, AL_LOOP_POINTS_SOFT, sampleOffs);
-		alSourcei(alSource, AL_LOOPING, AL_FALSE);
-	}
-
-	// set the buffer
-	alSourcei(alSource, AL_BUFFER, alBuffer);
-	return count;
-}
-
-/* SpuWrite re-sync: every voice whose envelope runs, whose sound comes
- * from SPU RAM, and whose decode window meets the written bytes [lo, hi)
- * is walked again from its head (the guest-visible countdown) and, when
- * an OpenAL source is playing or paused, rebuffered from the new content
- * and resumed at the sample it was at (a buffer cannot be replaced on a
- * playing source; the samples before the written bytes decode to the
- * same PCM). A voice with no source, or muted at key-on, keeps its
- * bookkeeping exact and stays silent as before. */
-static unsigned int s_resyncCount = 0;
-static unsigned int s_lastWriteResyncMask = 0;
-static unsigned int s_lastResyncMicros = 0;   /* wall time of the last stop-to-play gap */
-
-static void SPUAL_ResyncVoicesFor(uint32_t lo, uint32_t hi)
-{
-	s_lastWriteResyncMask = 0;
-	if (!g_spuInit || hi <= lo)
-		return;
-	SDL_LockMutex(g_SpuMutex);
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* v = &g_SpuVoices[i];
-		if (v->adsr_phase == PSYX_SPU_ENV_OFF)
-			continue;
-		if (v->decode_hi <= v->decode_lo || hi <= v->decode_lo || lo >= v->decode_hi)
-			continue;
-		SPUAL_Voice_RescanFromHead(v);
-		SPUAL_Voice_SetWindow(v);
-		ALuint src = v->alSource;
-		ALint state = AL_STOPPED;
-		ALfloat offset = 0.0f;
-		if (src != AL_NONE)
-		{
-			alGetSourcei(src, AL_SOURCE_STATE, &state);
-			/* The second offset carries the resampler's fractional position;
-			 * the integer sample offset drops it, up to one buffer sample
-			 * (two output samples at half pitch) per re-sync. */
-			alGetSourcef(src, AL_SEC_OFFSET, &offset);
-		}
-		/* A voice playing a sample override keeps its host PCM: the
-		 * replacement has no correspondence to the new bytes. */
-		if (src != AL_NONE && !v->override_active && (state == AL_PLAYING || state == AL_PAUSED))
-		{
-			/* A buffer cannot be replaced on a playing source: stop,
-			 * rebuffer, resume at the sample it was at. The samples before
-			 * the written bytes decode to the same PCM. */
-			const Uint64 t0 = SDL_GetPerformanceCounter();
-			alSourceStop(src);
-			int count = UpdateVoiceSampleEx(v, 1);
-			if (count > 0)
-			{
-				const ALfloat limit = (ALfloat)(count - 1) / 44100.0f;
-				if (offset > limit) offset = limit;
-				if (offset < 0.0f) offset = 0.0f;
-				alSourcef(src, AL_SEC_OFFSET, offset);
-				alSourcePlay(src);
-				if (state == AL_PAUSED)
-					alSourcePause(src);
-			}
-			s_lastResyncMicros = (unsigned int)((SDL_GetPerformanceCounter() - t0) * 1000000ULL /
-			                                    SDL_GetPerformanceFrequency());
-		}
-		s_resyncCount++;
-		s_lastWriteResyncMask |= 1u << i;
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-}
-
-extern "C" unsigned int PsyX_SPUAL_ResyncCount(void)
-{
-	return s_resyncCount;
-}
-
-extern "C" unsigned int PsyX_SPUAL_LastWriteResyncMask(void)
-{
-	return s_lastWriteResyncMask;
-}
-
-extern "C" unsigned int PsyX_SPUAL_LastResyncMicros(void)
-{
-	return s_lastResyncMicros;
-}
-
-extern "C" unsigned int PsyX_SPUAL_HeadBoundBreaks(void)
-{
-	return s_headBoundBreaks;
-}
-
-/** @brief Report one voice's guest head and its OpenAL source offset for an instrument.
- *
- * The head is replayed from key-on over SPU RAM as it is now
- * (SPUAL_Voice_Head); the source offset counts buffer samples from
- * decode_lo, one per decoder sample. Nothing is changed.
- * @param voice Voice index, 0-23.
- * @param out Receives the fields when the voice's envelope runs.
- * @return 1 when the voice's envelope runs, else 0. */
-extern "C" int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out)
-{
-	if (!g_spuInit || !out || voice < 0 || voice >= s_spuVoiceCount)
-		return 0;
-	SDL_LockMutex(g_SpuMutex);
-	const SPUALVoice* v = &g_SpuVoices[voice];
-	const int on = v->adsr_phase != PSYX_SPU_ENV_OFF || v->key_on_pending;
-	if (on)
-	{
-		out->addr = v->attr.addr;
-		out->loop_addr = v->attr.loop_addr;
-		out->pitch = v->attr.pitch;
-		out->decode_lo = v->decode_lo;
-		out->decode_hi = v->decode_hi;
-		out->dec = (long long)(v->consumed_dec_fp / 4096);
-		out->head_block = 0;
-		out->head_in_block = 0;
-		out->head = SPUAL_Voice_Head(v, &out->head_block, &out->head_in_block, NULL);
-		out->key_on_pending = v->key_on_pending;
-		out->al_state = 0;
-		out->al_offset = -1;
-		if (v->alSource != AL_NONE)
-		{
-			ALint st = 0, so = -1;
-			alGetSourcei(v->alSource, AL_SOURCE_STATE, &st);
-			alGetSourcei(v->alSource, AL_SAMPLE_OFFSET, &so);
-			out->al_state = st;
-			out->al_offset = so;
-		}
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-	return on;
-}
-
-/* Restart a voice's audible half from its guest-visible head: the source
- * is stopped, re-uploaded from SPU RAM and, when the envelope runs and the
- * SPU is not muted, resumed at the sample the countdown is at. A voice
- * whose envelope is off, or a muted SPU, leaves the source stopped with
- * sampledirty set so the next KeyOn re-uploads. Caller holds g_SpuMutex. */
-static void SPUAL_Voice_ResumeFromHead(SPUALVoice* v)
-{
-	if (v->alSource != AL_NONE)
-		alSourceStop(v->alSource);
-	v->sampledirty++;
-	v->override_rings_out = 0;
-	v->pitch_pinned = 0;
-	uint32_t head, in_block;
-	if (v->adsr_phase != PSYX_SPU_ENV_OFF && v->alSource != AL_NONE && !g_SPUMuted &&
-	    SPUAL_Voice_Head(v, &head, &in_block, NULL) > 0 && head >= v->attr.addr)
-	{
-		int count = UpdateVoiceSampleEx(v, 0);
-		int offset = (int)(((head - v->attr.addr) / 16u) * 28u + in_block);
-		if (count > 0 && v->override_active)
-			alSourcePlay(v->alSource); /* host PCM: no head to seek to */
-		else if (count > 0 && offset < count)
-		{
-			alSourcei(v->alSource, AL_SAMPLE_OFFSET, offset);
-			alSourcePlay(v->alSource);
-		}
-	}
-}
-
-int PsyX_SPUAL_SetMute(int on_off)
-{
-	int old_state = g_SPUMuted;
-	g_SPUMuted = on_off;
-	if (on_off)
-		PsyX_SPUAL_StopOrphans();
-	else if (old_state && g_spuInit)
-	{
-		/* A voice keyed on while muted ran its envelope and head with no
-		 * source playing; unmuting resumes every running voice at the
-		 * sample it is at, so a mute spanning a KeyOn ends where an
-		 * unmuted run would be. */
-		SDL_LockMutex(g_SpuMutex);
-		for (int i = 0; i < s_spuVoiceCount; i++)
-		{
-			SPUALVoice* v = &g_SpuVoices[i];
-			if (v->adsr_phase == PSYX_SPU_ENV_OFF || v->alSource == AL_NONE)
-				continue;
-			ALint state = 0;
-			alGetSourcei(v->alSource, AL_SOURCE_STATE, &state);
-			if (state != AL_PLAYING)
-				SPUAL_Voice_ResumeFromHead(v);
-		}
-		SDL_UnlockMutex(g_SpuMutex);
-	}
-	return old_state;
-}
-
-void PsyX_SPUAL_GetVoiceVolume(int vNum, short* volL, short* volR)
-{
-	if (volL)
-		*volL = g_SpuVoices[vNum].attr.volume.left;
-
-	if (volR)
-		*volR = g_SpuVoices[vNum].attr.volume.right;
-}
-
-void PsyX_SPUAL_GetVoicePitch(int vNum, u_short* pitch)
-{
-	*pitch = g_SpuVoices[vNum].attr.pitch;
-}
-
-// Pack PSYQ-style ADSR fields (ar/dr/sr/rr/sl plus a_mode/s_mode/r_mode)
-// into PSX hardware ADSR1/ADSR2 register words. Conversion is best-
-// effort: PSYQ exposes a more abstract API than the raw register
-// bits, so we reconstruct attack_exponential/sustain_direction/etc.
-// from the SPU_VOICE_LINEAR*/EXP* mode constants.
-static void SPUAL_PackADSR(SPUALVoice* voice, const SpuVoiceAttr* a)
-{
-	if (a->mask & SPU_VOICE_ADSR_ADSR1) voice->adsr1 = a->adsr1;
-	if (a->mask & SPU_VOICE_ADSR_ADSR2) voice->adsr2 = a->adsr2;
-
-	// Attack: only the rate is configurable per-field; SPU_VOICE_ADSR_AMODE
-	// chooses linear vs exponential.
-	if (a->mask & SPU_VOICE_ADSR_AR)
-	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0x7F << 8))
-		                    | ((a->ar & 0x7F) << 8));
-	}
-	if (a->mask & SPU_VOICE_ADSR_AMODE)
-	{
-		bool exp = (a->a_mode == SPU_VOICE_EXPIncN || a->a_mode == SPU_VOICE_EXPIncR);
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(1u << 15))
-		                    | ((exp ? 1u : 0u) << 15));
-	}
-	if (a->mask & SPU_VOICE_ADSR_DR)
-	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0xF << 4))
-		                    | ((a->dr & 0xF) << 4));
-	}
-	if (a->mask & SPU_VOICE_ADSR_SL)
-	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~0xF)
-		                    | (a->sl & 0xF));
-	}
-	if (a->mask & SPU_VOICE_ADSR_SR)
-	{
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(0x7F << 6))
-		                    | ((a->sr & 0x7F) << 6));
-	}
-	if (a->mask & SPU_VOICE_ADSR_SMODE)
-	{
-		bool dec = (a->s_mode == SPU_VOICE_LINEARDecN || a->s_mode == SPU_VOICE_LINEARDecR ||
-		            a->s_mode == SPU_VOICE_EXPDecN    || a->s_mode == SPU_VOICE_EXPDecR);
-		bool exp = (a->s_mode == SPU_VOICE_EXPIncN || a->s_mode == SPU_VOICE_EXPIncR ||
-		            a->s_mode == SPU_VOICE_EXPDecN || a->s_mode == SPU_VOICE_EXPDecR);
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~((1u << 14) | (1u << 15)))
-		                    | ((dec ? 1u : 0u) << 14)
-		                    | ((exp ? 1u : 0u) << 15));
-	}
-	if (a->mask & SPU_VOICE_ADSR_RR)
-	{
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~0x1F)
-		                    | (a->rr & 0x1F));
-	}
-	if (a->mask & SPU_VOICE_ADSR_RMODE)
-	{
-		bool exp = (a->r_mode == SPU_VOICE_EXPDec || a->r_mode == SPU_VOICE_EXPDecR ||
-		            a->r_mode == SPU_VOICE_EXPDecN);
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(1u << 5))
-		                    | ((exp ? 1u : 0u) << 5));
-	}
-}
-
-void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
-{
-	if (!g_spuInit)
-		return;
-
-	const float STEREO_FACTOR = 3.0f;
-
-	SDL_LockMutex(g_SpuMutex);
-
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		if ((psxAttrib->voice & SPU_VOICECH(i)) == 0)
-			continue;
-
-		SPUALVoice* voice = &g_SpuVoices[i];
-		ALuint alSource = voice->alSource;
-
-		// ADSR mirror + addr/pitch/volume mirror are independent of
-		// OpenAL — always update so the envelope sim runs even when
-		// the audio device is missing.
-		SPUAL_PackADSR(voice, psxAttrib);
-
-		if (psxAttrib->mask & SPU_VOICE_WDSA)
-		{
-			if (voice->attr.addr != psxAttrib->addr)
-				voice->sampledirty++;
-			voice->attr.addr = psxAttrib->addr;
-		}
-		if (psxAttrib->mask & SPU_VOICE_LSAX)
-		{
-			if (voice->attr.loop_addr != psxAttrib->loop_addr)
-				voice->sampledirty++;
-			voice->attr.loop_addr = psxAttrib->loop_addr;
-			/* The repeat address moves where a running voice's head goes
-			 * at its next END: re-derive the countdown and the window. */
-			if (voice->adsr_phase != PSYX_SPU_ENV_OFF)
-			{
-				SPUAL_Voice_RescanFromHead(voice);
-				SPUAL_Voice_SetWindow(voice);
-			}
-		}
-		if (psxAttrib->mask & SPU_VOICE_VOLL)
-			voice->attr.volume.left = psxAttrib->volume.left;
-		if (psxAttrib->mask & SPU_VOICE_VOLR)
-			voice->attr.volume.right = psxAttrib->volume.right;
-		if (psxAttrib->mask & SPU_VOICE_PITCH)
-		{
-			/* The step changes from the head's current position, fraction
-			 * kept; the END stays where it is in decoder samples. */
-			voice->attr.pitch = psxAttrib->pitch;
-		}
-
-		if (alSource == AL_NONE)
-			continue;
-
-		// OpenAL playback path: gain/panning/pause are derived from
-		// the mirror written above. Skipped entirely when no audio
-		// device is attached.
-		if ((psxAttrib->mask & SPU_VOICE_VOLL) || (psxAttrib->mask & SPU_VOICE_VOLR))
-		{
-			/* Per-voice volume registers are sweep-capable: bit 15 selects
-			 * fixed-vs-sweep, and in fixed mode bits 0..14 carry the level
-			 * halved, which the SPU doubles when it applies the value. A
-			 * written 0x2FFF therefore reaches the mixer as 24574, so the
-			 * value seen here is full scale at 16384 — the register is not
-			 * pre-shifted by the library, the doubling happens in hardware.
-			 * (CD input volume is a plain multiplier with no sweep mode and
-			 * so is full scale at 32768; the two scales differ.)
-			 *
-			 * The SPU main volume, which hardware applies to the summed mix,
-			 * is folded in here because each voice is its own OpenAL source.
-			 * Exact while main volume is set once with both channels equal,
-			 * as this game does; a title that ramped it mid-note would leave
-			 * already-playing voices on a stale gain until their next
-			 * attribute write, and per-channel differences are averaged. */
-			float left_gain = (float)(voice->attr.volume.left) / 16384.0f;
-			float right_gain = (float)(voice->attr.volume.right) / 16384.0f;
-			if (left_gain > 1.0f) left_gain = 1.0f;
-			if (right_gain > 1.0f) right_gain = 1.0f;
-			float pan = (acosf(left_gain) + asinf(right_gain)) / ((float)(M_PI));
-			pan = 2.0f * pan - 1.0f;
-			pan = pan * 0.5f;
-			alSource3f(alSource, AL_POSITION, pan * STEREO_FACTOR, 0, -sqrtf(1.0f - pan * pan));
-			alSourcef(alSource, AL_GAIN,
-			          (left_gain + right_gain) * 0.5f * s_spuMasterGain);
-		}
-		if (psxAttrib->mask & SPU_VOICE_PITCH)
-		{
-			ALint state;
-			alGetSourcei(alSource, AL_SOURCE_STATE, &state);
-			if (psxAttrib->pitch == 0 && state == AL_PLAYING)
-				alSourcePause(alSource);
-			else if (psxAttrib->pitch != 0 && state == AL_PAUSED)
-				alSourcePlay(alSource);
-			if (!voice->pitch_pinned)
-			{
-				const float pitch = (float)(voice->attr.pitch) / 4096.0f;
-				alSourcef(alSource, AL_PITCH, pitch);
-			}
-		}
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-}
-
-void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
-{
-	if (!g_spuInit)
-		return;
-
-	SDL_LockMutex(g_SpuMutex);
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		if ((voice_bit & SPU_VOICECH(i)) == 0)
-			continue;
-
-		SPUALVoice* voice = &g_SpuVoices[i];
-		ALuint alSource = voice->alSource;
-
-		// Update game-logic state (keyed_on + ADSR sim) regardless of
-		// whether OpenAL has a source to play through. Without this,
-		// SpuGetKeyStatus would never report SPU_RESET in headless or
-		// no-audio-device runs and the game would leak voice slots.
-		if (on_off)
-		{
-			voice->keyed_on = 1;
-			voice->key_on_pending = 1;
-			voice->override_active = 0;
-		}
-		else
-		{
-			/* A key-off written behind a pending key-on follows it, as when
-			 * the key-on applied at its write. */
-			if (voice->key_on_pending)
-				SPUAL_Voice_KeyOn(voice);
-			voice->keyed_on = 0;
-			SPUAL_Voice_EnvKeyOff(voice);
-		}
-
-		/* A voice with no source (headless, no device) still runs the
-		 * decode + override consult on key-on: the sfx pack's identity,
-		 * verification and counters live there and must not depend on
-		 * an audio device existing. Only the AL calls are gated. */
-		if (on_off && !g_SPUMuted)
-		{
-			if (alSource != AL_NONE)
-				alSourceStop(alSource);
-			UpdateVoiceSample(voice);
-			if (alSource != AL_NONE)
-				alSourcePlay(alSource);
-		}
-		else if (alSource != AL_NONE)
-		{
-			/* Key-off after the stock sample expired on its own (the
-			 * one-shot counter reached zero) is the game tidying up a
-			 * finished voice: a longer replacement keeps ringing on an
-			 * orphan. Key-off with samples remaining is a deliberate stop. */
-			if (voice->override_rings_out && SPUAL_Voice_EndReached(voice))
-				SPUAL_OrphanVoice(voice);
-			else
-				alSourceStop(alSource);
-			voice->override_rings_out = 0;
-		}
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-}
-
-// Map ADSR phase + keyed_on to PSX libspu key-status return code.
-// Spyro's spu.c (and many other games) polls this to detect natural
-// sample completion and free voice slots; without correct mapping
-// the 24-voice pool leaks and subsequent sounds drop.
-//   SPU_OFF        = 0  key-off, env-off  (idle / never keyed)
-//   SPU_ON         = 1  key-on,  env-on   (playing)
-//   SPU_OFF_ENV_ON = 2  key-off, env-on   (release fade in progress)
-//   SPU_ON_ENV_OFF = 3  key-on,  env-off  (= SPU_RESET; finished while keyed)
-static int SPUAL_VoiceKeyStatus(const SPUALVoice* v)
-{
-	if (v->key_on_pending)
-		return SPU_ON;
-	const uint8_t phase = v->adsr_phase;
-	if (phase == PSYX_SPU_ENV_OFF)
-		return v->keyed_on ? SPU_ON_ENV_OFF : SPU_OFF;
-	if (phase == PSYX_SPU_ENV_RELEASE)
-		return SPU_OFF_ENV_ON;
-	return SPU_ON;
-}
-
-int PsyX_SPUAL_GetKeyStatus(u_int voice_bit)
-{
-	int result = SPU_OFF;
-	SDL_LockMutex(g_SpuMutex);
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		if (voice_bit != SPU_VOICECH(i))
-			continue;
-		result = SPUAL_VoiceKeyStatus(&g_SpuVoices[i]);
-		break;
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-	return result;
-}
-
-void PsyX_SPUAL_GetAllKeysStatus(char* status)
-{
-	SDL_LockMutex(g_SpuMutex);
-	for (int i = 0; i < s_spuVoiceCount; i++)
-		status[i] = (char)SPUAL_VoiceKeyStatus(&g_SpuVoices[i]);
-	SDL_UnlockMutex(g_SpuMutex);
-}
-
-// Envelope level (the voice's ENVX register) of voice `voice`, with its
-// software key flag (set by SetKey on, cleared by SetKey off) in
-// *keyed_on. libspu's key status is computed from these two. 0 with
-// *keyed_on 0 for a voice index out of range.
-extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
-{
-	*keyed_on = 0;
-	if (voice < 0 || voice >= s_spuVoiceCount)
-		return 0;
-	SDL_LockMutex(g_SpuMutex);
-	const SPUALVoice* v = &g_SpuVoices[voice];
-	*keyed_on = v->keyed_on ? 1 : 0;
-	const int envx = v->adsr_volume;
-	SDL_UnlockMutex(g_SpuMutex);
-	return envx;
-}
-
-/** @brief Advance a running voice by one output sample: the head by the pitch, then the envelope, or Off with ENVX 0 when the head leaves its END block.
- *
- * psx-spx, SPU ADPCM Sample Rate and Voice Flags: each sample adds the
- * pitch to the voice's 4.12 counter; the head leaving a block flagged
- * loop_end without loop_repeat sets the voice to Off with envelope level
- * 0000h.
- * @param v The voice; its phase is not Off. */
-static void SPUAL_Voice_Step(SPUALVoice* v)
-{
-	v->consumed_dec_fp += v->attr.pitch;
-	if (SPUAL_Voice_EndReached(v))
-	{
-		v->adsr_phase = PSYX_SPU_ENV_OFF;
-		v->adsr_volume = 0;
-		return;
-	}
-	SPUAL_Voice_EnvTick(v);
-}
-
-/** @brief Advance every voice's envelope and head by `samples` output samples, applying a pending key-on after the first.
- *
- * Also renders the same number of mixed frames into the loopback capture
- * when one is active.
- * @param samples Output samples (44.1 kHz) to run. */
-void PsyX_SPUAL_TickEnvelope(int samples)
-{
-	if (samples <= 0) return;
-	SDL_LockMutex(g_SpuMutex);
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* v = &g_SpuVoices[i];
-		for (int s = 0; s < samples; s++)
-		{
-			if (v->adsr_phase != PSYX_SPU_ENV_OFF)
-				SPUAL_Voice_Step(v);
-			if (v->key_on_pending)
-				SPUAL_Voice_KeyOn(v);
-			else if (v->adsr_phase == PSYX_SPU_ENV_OFF)
-				break;
-		}
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-
-	/* Loopback capture: pull the mixed PCM for these `samples` frames (the
-	 * SPU envelope cadence is the audio clock — 735 frames/VBL), feed the
-	 * live monitor, and tee into the capture ring for the recorder. Rendered
-	 * outside g_SpuMutex; audio runs on the single game/host fiber so the
-	 * OpenAL state is stable here. */
-	if (s_alLoopback && s_alcRenderSamplesSOFT)
-	{
-		int16_t tmp[2048 * 2];
-		int remaining = samples;
-		while (remaining > 0)
-		{
-			const int n = remaining > 2048 ? 2048 : remaining;
-			s_alcRenderSamplesSOFT(g_ALCdevice, tmp, n);  /* n stereo frames */
-			if (s_capPlayback)
-				SDL_PutAudioStreamData(s_capPlayback, tmp, n * 2 * (int)sizeof(int16_t));
-			SDL_LockMutex(s_capMutex);
-			for (int f = 0; f < n; f++)
-			{
-				if (s_capCount >= SPUAL_CAP_FRAMES)
-				{
-					/* Ring full (consumer behind) — drop oldest. */
-					s_capTail = (s_capTail + 1) % SPUAL_CAP_FRAMES;
-					s_capCount--;
-					s_capDropped++;
-				}
-				s_capRing[s_capHead * 2 + 0] = tmp[f * 2 + 0];
-				s_capRing[s_capHead * 2 + 1] = tmp[f * 2 + 1];
-				s_capHead = (s_capHead + 1) % SPUAL_CAP_FRAMES;
-				s_capCount++;
-				s_capProduced++;
-			}
-			SDL_UnlockMutex(s_capMutex);
-			remaining -= n;
-		}
-	}
-}
-
-/* Drain up to max_frames mixed stereo s16 frames into `out` (interleaved
- * L,R). Returns the number of stereo frames written. 0 if capture inactive.
- * Called by the host (openpete) to feed the recorder's audio stream. */
-extern "C" int PsyX_SPUAL_CaptureDrain(int16_t* out, int max_frames)
-{
-	if (!s_alLoopback || !s_capMutex || !out || max_frames <= 0)
-		return 0;
-	int drained = 0;
-	SDL_LockMutex(s_capMutex);
-	while (drained < max_frames && s_capCount > 0)
-	{
-		out[drained * 2 + 0] = s_capRing[s_capTail * 2 + 0];
-		out[drained * 2 + 1] = s_capRing[s_capTail * 2 + 1];
-		s_capTail = (s_capTail + 1) % SPUAL_CAP_FRAMES;
-		s_capCount--;
-		drained++;
-	}
-	SDL_UnlockMutex(s_capMutex);
-	return drained;
-}
-
-/* Capture-ring accounting. The ring drops its oldest frames when the consumer
- * falls behind (see the producer above), which silently time-compresses the
- * recorded audio track. Without these counters a short recording is
- * indistinguishable from a correct one, so the host reports them when a
- * capture stops. */
-/* Zero the ring accounting. The host calls this when it discards the pre-roll
- * backlog at encoder start: frames dropped before the recording begins are
- * expected, and counting them would mask the drops that actually corrupt a
- * stream. */
-extern "C" void PsyX_SPUAL_CaptureResetStats(void)
-{
-	s_capProduced = 0;
-	s_capDropped = 0;
-}
-
-extern "C" void PsyX_SPUAL_CaptureStats(unsigned long long* produced,
-                                        unsigned long long* dropped)
-{
-	if (produced) *produced = s_capProduced;
-	if (dropped)  *dropped  = s_capDropped;
-}
-
-/* 1 if loopback capture is live (host should pull audio), else 0. */
-extern "C" int PsyX_SPUAL_CaptureActive(void)
-{
-	return s_alLoopback;
-}
-
-int PsyX_SPUAL_SetReverb(int on_off)
-{
-	int old_state = g_enableSPUReverb;
-	g_enableSPUReverb = on_off;
-
-	if (!g_spuInit)
-		return old_state;
-#ifndef __EMSCRIPTEN__
-	// switch if needed
-	if (g_ALEffectsSupported && old_state != g_enableSPUReverb)
-	{
-		if (g_enableSPUReverb)
-		{
-			alAuxiliaryEffectSloti(g_ALEffectSlots[g_currEffectSlotIdx], AL_EFFECTSLOT_EFFECT, g_nAlReverbEffect);
-		}
-		else
-		{
-			g_currEffectSlotIdx = 0;
-			alAuxiliaryEffectSloti(g_ALEffectSlots[0], AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
-			alAuxiliaryEffectSloti(g_ALEffectSlots[1], AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
-		}
-	}
-#endif // __EMSCRIPTEN__
-	return old_state;
-}
-
-int PsyX_SPUAL_GetReverbState()
-{
-	return g_enableSPUReverb;
-}
-
-u_int PsyX_SPUAL_SetReverbVoice(int on_off, u_int voice_bit)
-{
-	if (!g_spuInit)
-		return 0;
-
-	if (!g_ALEffectsSupported)
-		return 0;
-
-	SDL_LockMutex(g_SpuMutex);
-
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		if ((voice_bit & SPU_VOICECH(i)) == 0)
-			continue;
-
-		SPUALVoice* voice = &g_SpuVoices[i];
-		ALuint alSource = voice->alSource;
-		if (alSource == AL_NONE)
-			continue;
-
-		voice->reverb = on_off > 0;
-#ifndef __EMSCRIPTEN__
-		if (on_off)
-			alSource3i(alSource, AL_AUXILIARY_SEND_FILTER, g_ALEffectSlots[g_currEffectSlotIdx], 0, AL_FILTER_NULL);
-		else
-			alSource3i(alSource, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
-#endif // __EMSCRIPTEN__
-	}
-
-	SDL_UnlockMutex(g_SpuMutex);
-
-	return 0;
-}
-
-u_int PsyX_SPUAL_GetReverbVoice()
-{
-	u_int bits = 0;
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* voice = &g_SpuVoices[i];
-		if (voice->reverb)
-			bits |= SPU_KEYCH(i);
-	}
-	return bits;
-}
-/* ─── SPU state-export (used by openpete save states) ─────────────────────
- * Deterministic per-voice mirror + the SPU sample RAM, snapshot/restore in
- * the same style as PsyX_VRAM_*. The OpenAL half (alBuffer/alSource
- * handles) is host-runtime-only and is NOT serialized: on restore every
- * source is stopped and marked sample-dirty, so pre-restore audio dies and
- * the next KeyOn re-uploads from the restored sample RAM. The envelope sim
- * fields ARE restored exactly — SpuGetKeyStatus readbacks continue from
- * the saved phase machine (guest voice-pool bookkeeping stays coherent). */
-
-typedef struct
-{
-	SpuVoiceAttr attr;
-	uint16_t reverb;
-	uint16_t keyed_on;
-	uint16_t adsr1;
-	uint16_t adsr2;
-	uint8_t  adsr_phase;
-	uint8_t  key_on_pending;
-	uint8_t  pad_[2];
-	int16_t  adsr_volume;
-	PsyX_SPUEnvelope env;
-	int32_t  one_shot_end_dec;
-	int64_t  consumed_dec_fp;
-} SPUALVoiceState;
-
-typedef struct
-{
-	uint32_t writeptr_off;   /* s_SpuMemory.writeptr - samplemem */
-	uint32_t malloc_val;     /* s_spuMallocVal bump cursor */
-	SPUALVoiceState voices[24 /* s_spuVoiceCount */];
-} SPUALState;
-
-extern "C" unsigned int PsyX_SPUAL_StateSize(void)
-{
-	return (unsigned int)sizeof(SPUALState);
-}
-
-extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
-{
-	if (!dst || size != sizeof(SPUALState))
-		return -1;
-	SPUALState* st = (SPUALState*)dst;
-	SDL_LockMutex(g_SpuMutex);
-	st->writeptr_off = s_SpuMemory.writeptr
-	                 ? (uint32_t)(s_SpuMemory.writeptr - s_SpuMemory.samplemem)
-	                 : 0u;
-	st->malloc_val = (uint32_t)s_spuMallocVal;
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		const SPUALVoice* v = &g_SpuVoices[i];
-		SPUALVoiceState* o = &st->voices[i];
-		memset(o, 0, sizeof(*o));
-		o->attr        = v->attr;
-		o->reverb      = v->reverb;
-		o->keyed_on    = (uint16_t)v->keyed_on;
-		o->adsr1       = v->adsr1;
-		o->adsr2       = v->adsr2;
-		o->adsr_phase  = v->adsr_phase;
-		o->adsr_volume = v->adsr_volume;
-		o->env = v->env;
-		o->one_shot_end_dec = v->one_shot_end_dec;
-		o->key_on_pending = (uint8_t)v->key_on_pending;
-		o->consumed_dec_fp = v->consumed_dec_fp;
-	}
-	SDL_UnlockMutex(g_SpuMutex);
-	return 0;
-}
-
-extern "C" int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
-                                          int quiet_al)
-{
-	if (!src || size != sizeof(SPUALState))
-		return -1;
-	const SPUALState* st = (const SPUALState*)src;
-	SDL_LockMutex(g_SpuMutex);
-	s_SpuMemory.writeptr = s_SpuMemory.samplemem + st->writeptr_off;
-	s_spuMallocVal = (int)st->malloc_val;
-	for (int i = 0; i < s_spuVoiceCount; i++)
-	{
-		SPUALVoice* v = &g_SpuVoices[i];
-		const SPUALVoiceState* o = &st->voices[i];
-		v->attr        = o->attr;
-		v->reverb      = o->reverb;
-		v->keyed_on    = (int)o->keyed_on;
-		v->adsr1       = o->adsr1;
-		v->adsr2       = o->adsr2;
-		v->adsr_phase  = o->adsr_phase;
-		v->adsr_volume = o->adsr_volume;
-		v->env = o->env;
-		v->one_shot_end_dec = o->one_shot_end_dec;
-		v->key_on_pending = (int)o->key_on_pending;
-		v->consumed_dec_fp = o->consumed_dec_fp;
-		SPUAL_Voice_SetWindow(v);
-		/* The audible half: the source is playing pre-restore content (or
-		 * nothing). A voice whose envelope runs is re-uploaded from the
-		 * restored sample RAM and resumed at its head; the rest stop, and
-		 * sampledirty forces their next KeyOn to re-upload. */
-		if (!quiet_al)
-		{
-			/* quiet_al=1 (speculative/high-rate restore): leave the
-			 * audible half alone — the caller re-runs the same timeline
-			 * and the deterministic mirror above is all that matters. */
-			SPUAL_Voice_ResumeFromHead(v);
-		}
-	}
-	if (!quiet_al)
-		PsyX_SPUAL_StopOrphans();
-	SDL_UnlockMutex(g_SpuMutex);
-	return 0;
-}
-
-extern "C" unsigned int PsyX_SPUAL_MemSize(void)
-{
-	return (unsigned int)SPU_MEMSIZE;
-}
-
-extern "C" int PsyX_SPUAL_SnapshotMem(void* dst, unsigned int size)
-{
-	if (!dst || size != (unsigned int)SPU_MEMSIZE)
-		return -1;
-	SDL_LockMutex(g_SpuMutex);
-	memcpy(dst, s_SpuMemory.samplemem, SPU_MEMSIZE);
-	SDL_UnlockMutex(g_SpuMutex);
-	return 0;
-}
-
-extern "C" int PsyX_SPUAL_RestoreMem(const void* src, unsigned int size)
-{
-	if (!src || size != (unsigned int)SPU_MEMSIZE)
-		return -1;
-	SDL_LockMutex(g_SpuMutex);
-	memcpy(s_SpuMemory.samplemem, src, SPU_MEMSIZE);
-	SDL_UnlockMutex(g_SpuMutex);
-	return 0;
-}
-
-extern "C" int PsyX_SPUAL_RestoreState(const void* src, unsigned int size)
-{
-	return PsyX_SPUAL_RestoreStateEx(src, size, 0);
 }

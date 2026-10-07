@@ -5,6 +5,7 @@
 #include "psx/libspu.h"
 #include "PsyX/PsyX_config.h"
 #include "PsyX/common/pgxp_defs.h"
+#include "PsyX_SPUFeed.h"
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 extern "C" {
@@ -29,41 +30,58 @@ extern void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit);
 extern int PsyX_SPUAL_GetKeyStatus(u_int voice_bit);
 extern void PsyX_SPUAL_GetAllKeysStatus(char* status);
 
-/* Advance the deterministic ADSR envelope simulation for all 24
- * voices by `samples` SPU samples (44100 Hz). Called once per game
- * VBL (~735 samples NTSC) by openpete so that game-logic-relevant
- * SPU state transitions track real PSX timing regardless of host
- * audio backend or whether an audio device is available.
- *
- * The envelope generator follows psx-spx ("SPU Volume and ADSR
- * Generator") and is independent of the audio device. */
+/* Run the software SPU for `samples` output samples (44.1 kHz): every
+ * voice's head, envelope and sound, the CD audio input, reverb and the main
+ * volume, from SPU RAM. The host calls it with the samples its guest time
+ * has advanced by, so the state the guest reads back (key status, ENVX)
+ * and the mix advance on one clock. The frames go to the device feed and
+ * the capture ring, or to the speculation buffer (PsyX_SPUAL_Speculate).
+ * The voice envelope follows psx-spx ("SPU Volume and ADSR Generator"). */
 extern void PsyX_SPUAL_TickEnvelope(int samples);
 
-// Loopback audio capture (gated on g_psyx_audioCaptureMode at InitSound).
-// CaptureDrain pulls mixed stereo s16 @ 44100 frames into a caller buffer
-// (interleaved L,R), returning frames written; CaptureActive reports whether
-// loopback capture is live. Both return 0 while capture is inactive.
+/* Speculation: on=1 sends rendered frames to a side buffer (the host has
+ * saved the SPU state and will restore it or keep it); on=0 ends it. With
+ * `commit` set the speculated samples became the timeline and the side
+ * buffer goes to the sinks; otherwise it is dropped and the host-side inputs
+ * the speculation advanced (the CD input's read position, the ring-out
+ * tails) rewind to its start. A CD input clear during the speculation
+ * keeps the read side where it is. */
+extern void PsyX_SPUAL_Speculate(int on, int commit);
+extern int  PsyX_SPUAL_Speculating(void);
+
+/* Capture ring: on=1 tees every rendered frame (stereo s16 @ 44100) into a
+ * ring the host drains with CaptureDrain (a recorder, a dump). */
+extern void PsyX_SPUAL_SetCapture(int on);
 extern int PsyX_SPUAL_CaptureDrain(short* out, int max_frames);
 extern int PsyX_SPUAL_CaptureActive(void);
-// Frames pushed into / discarded from the capture ring. A non-zero dropped
-// count means the recorded audio is time-compressed and must not be trusted
-// for timing or level comparisons.
-// SpuWrite re-sync accounting: voices rebuffered because a write landed in
-// their decode window (total since start; the voice mask of the last write).
-extern unsigned int PsyX_SPUAL_ResyncCount(void);
-extern unsigned int PsyX_SPUAL_LastWriteResyncMask(void);
-// Wall time of the last stop/rebuffer/play re-sync, microseconds (0 when the
-// last re-sync rewrote the buffer in place).
-extern unsigned int PsyX_SPUAL_LastResyncMicros(void);
-// Head replays that hit the walk bound or ran off SPU RAM (the countdown is
-// then left as it was).
-extern unsigned int PsyX_SPUAL_HeadBoundBreaks(void);
 
-/* One voice's playback position for an instrument: the guest-visible head
- * (decoder samples since key-on and the block it is in, replayed over SPU
- * RAM) beside the OpenAL source's offset into the buffer it plays, which
- * holds the decode window [decode_lo, decode_hi) at one buffer sample per
- * decoder sample. */
+/* SPU-wide registers (libspu SpuSetCommonAttr): main volume and its mode,
+ * CD input volume, CD input and CD reverb enables. */
+extern void PsyX_SPUAL_SetCommonAttr(const SpuCommonAttr* attr);
+/* Main volume as a linear gain (current levels, full scale 8000h). */
+extern float PsyX_SPUAL_GetMasterVolume(void);
+/* Reverb unit registers: the 32 at 1F801DC0h..1F801DFEh in order, EVOLL,
+ * EVOLR, and ESA in 8-byte units. */
+extern void PsyX_SPUAL_SetReverbRegisters(const unsigned short* regs32, short evol_l,
+                                          short evol_r, unsigned int esa);
+/* Noise clock (ATTR step 0..3, shift 0..15), NON and PMON voice masks. */
+extern void PsyX_SPUAL_SetNoisePitchMod(int noise_step, int noise_shift,
+                                        unsigned int non_mask, unsigned int pmon_mask);
+/* 22.05 kHz reverb cycles run (0 while the unit is off). */
+extern unsigned long long PsyX_SPUAL_ReverbTicks(void);
+
+/* CD audio input: 44.1 kHz frames the CD decoder hands the SPU (mono or
+ * stereo), consumed one per output sample while the input is enabled,
+ * scaled by AVOL and by the host gain. Space and push in frames. */
+extern int  PsyX_SPUAL_CDInputSpace(void);
+extern int  PsyX_SPUAL_CDInputPush(const short* pcm, int frames, int channels);
+extern void PsyX_SPUAL_CDInputClear(void);
+extern void PsyX_SPUAL_CDInputSetGain(float gain);
+extern void PsyX_SPUAL_CDInputStats(unsigned long long* consumed, unsigned long long* starved);
+
+/* One voice's playback position for an instrument: the head (decoder
+ * samples stepped since key-on, the block it is in and the samples into
+ * it) and the decode window [decode_lo, decode_hi). */
 typedef struct PsyX_SPUAL_VoiceHead {
 	unsigned int addr;          /* start address (SPU RAM bytes) */
 	unsigned int loop_addr;     /* repeat address the game wrote */
@@ -75,8 +93,8 @@ typedef struct PsyX_SPUAL_VoiceHead {
 	unsigned int head_block;    /* block address of the head (head == 1) */
 	unsigned int head_in_block; /* decoder samples into that block */
 	int          key_on_pending;
-	int          al_state;      /* AL_SOURCE_STATE, 0 without a source */
-	int          al_offset;     /* AL_SAMPLE_OFFSET, -1 without a source */
+	int          al_state;      /* 0: no per-voice device source exists */
+	int          al_offset;     /* -1 */
 } PsyX_SPUAL_VoiceHead;
 /* Fill `out` for `voice`; returns 1 while its envelope runs, else 0 (out
  * untouched). Takes the SPU mutex. */
@@ -87,24 +105,15 @@ extern void PsyX_SPUAL_CaptureStats(unsigned long long* produced,
 // Zero the counters; call when discarding the pre-roll backlog at capture start.
 extern void PsyX_SPUAL_CaptureResetStats(void);
 
-// SPU main volume (SPU_COMMON_MVOLL/R), linear 0..1. Hardware applies it to
-// the summed mix, so it multiplies every voice gain and the XA stream gain.
-extern void PsyX_SPUAL_SetMasterVolume(float linear_gain);
-extern float PsyX_SPUAL_GetMasterVolume(void);
-
-/* SPU state-export (used by openpete save states) — deterministic
- * per-voice mirror (+ transfer/alloc cursors) and the SPU sample RAM.
- * Snapshot/restore in the PsyX_VRAM_* style: fixed sizes (query first),
- * mismatched sizes return non-zero. Restore stops every OpenAL source and
- * marks samples dirty (next KeyOn re-uploads from the restored RAM); the
- * envelope-sim fields restore exactly so SpuGetKeyStatus stays coherent
- * with the loaded guest state. */
+/* SPU state-export (save states): the whole software SPU (voices, envelopes,
+ * heads, decoder history, sweeps, reverb, noise, transfer/alloc cursors)
+ * and the SPU sample RAM. Fixed sizes (query first); mismatched sizes
+ * return non-zero. */
 extern unsigned int PsyX_SPUAL_StateSize(void);
 extern int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size);
 extern int PsyX_SPUAL_RestoreState(const void* src, unsigned int size);
-/* quiet_al=1: restore ONLY the deterministic mirror (no source stops, no
- * sample-dirty) — for high-rate same-timeline restores (runahead/rewind
- * stress) where the audible half must not be perturbed. */
+/* quiet_al=1: a same-timeline restore (runahead, rewind stress); the
+ * ring-out tails keep playing. quiet_al=0 stops them. */
 extern int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
                                      int quiet_al);
 extern unsigned int PsyX_SPUAL_MemSize(void);
@@ -121,10 +130,10 @@ extern const u_char* PsyX_SPUAL_MemPtr(unsigned int* size_out);
 
 /* Sample override (see PsyX_SPUAL_SetSampleOverride). The callback is
  * invoked under the SPU mutex on the thread that keys the voice, with
- * the stock decode already sized: `stock_samples` at 44.1 kHz, and
- * whether the stock def loops. It must not block. Return 1 and fill
- * `out` to substitute; `pcm` must stay valid until `done` (if set) is
- * called, which happens right after the buffer upload. */
+ * the stock sample sized: `stock_samples` at 44.1 kHz, and whether the
+ * stock def loops. It must not block. Return 1 and fill `out` to
+ * substitute; `pcm` must stay valid until `done` (if set) is called,
+ * which happens right after the PCM is copied. */
 typedef struct PsyX_SPUAL_SampleOverride {
 	const short* pcm;
 	int          count;       /* samples */
@@ -134,8 +143,8 @@ typedef struct PsyX_SPUAL_SampleOverride {
 	int          flat;        /* in: pin playback to `rate` — ignore the game's
 	                           * pitch writes for this key-on (audible only) */
 	int          rings_out;   /* out: the file outlasts the stock sample; when
-	                           * the game keys the voice off at the stock end,
-	                           * the tail keeps playing on an orphan source */
+	                           * the stock sample ends, the tail keeps
+	                           * playing on a tail slot */
 	void       (*done)(struct PsyX_SPUAL_SampleOverride*);
 	void*        user;
 } PsyX_SPUAL_SampleOverride;
