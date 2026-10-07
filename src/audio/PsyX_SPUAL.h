@@ -59,6 +59,29 @@ extern unsigned int PsyX_SPUAL_LastResyncMicros(void);
 // then left as it was).
 extern unsigned int PsyX_SPUAL_HeadBoundBreaks(void);
 
+/* One voice's playback position for an instrument: the guest-visible head
+ * (decoder samples since key-on and the block it is in, replayed over SPU
+ * RAM) beside the OpenAL source's offset into the buffer it plays, which
+ * holds the decode window [decode_lo, decode_hi) at one buffer sample per
+ * decoder sample. */
+typedef struct PsyX_SPUAL_VoiceHead {
+	unsigned int addr;          /* start address (SPU RAM bytes) */
+	unsigned int loop_addr;     /* repeat address the game wrote */
+	unsigned int pitch;         /* 4096 = 44.1 kHz */
+	unsigned int decode_lo;     /* decode window, SPU RAM bytes */
+	unsigned int decode_hi;
+	long long    dec;           /* decoder samples consumed since key-on */
+	int          head;          /* 1 head found, 0 sample ended, -1 walk failed */
+	unsigned int head_block;    /* block address of the head (head == 1) */
+	unsigned int head_in_block; /* decoder samples into that block */
+	int          key_on_pending;
+	int          al_state;      /* AL_SOURCE_STATE, 0 without a source */
+	int          al_offset;     /* AL_SAMPLE_OFFSET, -1 without a source */
+} PsyX_SPUAL_VoiceHead;
+/* Fill `out` for `voice`; returns 1 while its envelope runs, else 0 (out
+ * untouched). Takes the SPU mutex. */
+extern int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out);
+
 extern void PsyX_SPUAL_CaptureStats(unsigned long long* produced,
                                     unsigned long long* dropped);
 // Zero the counters; call when discarding the pre-roll backlog at capture start.

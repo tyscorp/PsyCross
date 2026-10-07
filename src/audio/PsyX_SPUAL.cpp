@@ -1629,6 +1629,48 @@ extern "C" unsigned int PsyX_SPUAL_HeadBoundBreaks(void)
 	return s_headBoundBreaks;
 }
 
+/** @brief Report one voice's guest head and its OpenAL source offset for an instrument.
+ *
+ * The head is replayed from key-on over SPU RAM as it is now
+ * (SPUAL_Voice_Head); the source offset counts buffer samples from
+ * decode_lo, one per decoder sample. Nothing is changed.
+ * @param voice Voice index, 0-23.
+ * @param out Receives the fields when the voice's envelope runs.
+ * @return 1 when the voice's envelope runs, else 0. */
+extern "C" int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out)
+{
+	if (!g_spuInit || !out || voice < 0 || voice >= s_spuVoiceCount)
+		return 0;
+	SDL_LockMutex(g_SpuMutex);
+	const SPUALVoice* v = &g_SpuVoices[voice];
+	const int on = v->adsr_phase != PSYX_SPU_ENV_OFF || v->key_on_pending;
+	if (on)
+	{
+		out->addr = v->attr.addr;
+		out->loop_addr = v->attr.loop_addr;
+		out->pitch = v->attr.pitch;
+		out->decode_lo = v->decode_lo;
+		out->decode_hi = v->decode_hi;
+		out->dec = (long long)(v->consumed_dec_fp / 4096);
+		out->head_block = 0;
+		out->head_in_block = 0;
+		out->head = SPUAL_Voice_Head(v, &out->head_block, &out->head_in_block, NULL);
+		out->key_on_pending = v->key_on_pending;
+		out->al_state = 0;
+		out->al_offset = -1;
+		if (v->alSource != AL_NONE)
+		{
+			ALint st = 0, so = -1;
+			alGetSourcei(v->alSource, AL_SOURCE_STATE, &st);
+			alGetSourcei(v->alSource, AL_SAMPLE_OFFSET, &so);
+			out->al_state = st;
+			out->al_offset = so;
+		}
+	}
+	SDL_UnlockMutex(g_SpuMutex);
+	return on;
+}
+
 /* Restart a voice's audible half from its guest-visible head: the source
  * is stopped, re-uploaded from SPU RAM and, when the envelope runs and the
  * SPU is not muted, resumed at the sample the countdown is at. A voice
