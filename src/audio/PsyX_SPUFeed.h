@@ -16,6 +16,13 @@
 extern "C" {
 #endif
 
+#define PSYX_SPUFEED_PHASES 8
+
+/* Counters of one host phase (PsyX_SPUFeed_SetPhase). */
+typedef struct PsyX_SPUFeed_PhaseStats {
+	unsigned long long pushed, held, overflow, underruns, primes;
+} PsyX_SPUFeed_PhaseStats;
+
 typedef struct PsyX_SPUFeed_Stats {
 	unsigned long long pushed;      /* frames the producer pushed (held pushes excluded) */
 	unsigned long long held;        /* frames dropped while held */
@@ -31,6 +38,15 @@ typedef struct PsyX_SPUFeed_Stats {
 	int    depth_p99;
 	double ratio;                   /* current input frames per output frame */
 	double rate;                    /* producer/device rate estimate */
+	/* Accounting: pushed = taken + overflow + discarded + fifo (input
+	 * frames); consumed = data_out + silence_out (output frames). */
+	unsigned long long taken;       /* input frames the resampler consumed */
+	unsigned long long discarded;   /* frames dropped from the FIFO at a hold's release */
+	unsigned int fifo;              /* frames in the FIFO now */
+	unsigned long long data_out;    /* output frames of data the device consumed */
+	unsigned long long silence_out; /* output frames of silence the device consumed */
+	PsyX_SPUFeed_PhaseStats phase[PSYX_SPUFEED_PHASES];
+	char phase_name[PSYX_SPUFEED_PHASES][16];
 } PsyX_SPUFeed_Stats;
 
 /* Create the streaming source on the current OpenAL context; returns 1 on
@@ -46,8 +62,8 @@ void PsyX_SPUFeed_Push(const short* frames, int n);
  * every push and by the host loop. */
 void PsyX_SPUFeed_Pump(void);
 
-/* Hold: the producer is not running in real time (paused, fast-forward).
- * Pushes are dropped and the device plays out its queue, then silence,
+/* Hold: the producer is not running in real time (boot, paused,
+ * fast-forward). The feed starts held. Pushes are dropped and the device plays out its queue, then silence,
  * without counting an underrun; data restarts once the target depth has
  * queued again. While no data plays the device is fed silence, so the
  * frames it consumes keep measuring its clock. */
@@ -58,12 +74,23 @@ void PsyX_SPUFeed_SetHold(int on);
  * tracks the drift between the producer's and the device's clocks. */
 void PsyX_SPUFeed_SetNominalRate(double rate);
 
+/* The host's phase (an index below PSYX_SPUFEED_PHASES, named on first
+ * use) and a tag (its VBL count): pushes, holds, overflows, underruns and
+ * primes are counted per phase, and the timeline log names both. */
+void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag);
+
+/* Timeline log: one line per hold, release, prime, underrun, overflow
+ * start and end, and every 250 ms of device time, with the counters.
+ * NULL or "" closes it. */
+void PsyX_SPUFeed_SetLog(const char* path);
+
 /* Synthetic device for measurement: no OpenAL; the device consumes one
  * 1024-frame period at a time on a virtual clock that runs `drift` faster
  * than the producer's nominal 44.1 kHz (drift -0.024 = device 2.4% slow),
  * and the producer's pushes arrive with jitter and periodic 45 ms stalls
- * followed by catch-up bursts, from a seeded generator. */
-void PsyX_SPUFeed_Simulate(double drift, unsigned int seed);
+ * followed by catch-up bursts, from a seeded generator. The device consumes
+ * nothing for `start_stall` seconds after the first release from hold. */
+void PsyX_SPUFeed_Simulate(double drift, unsigned int seed, double start_stall);
 
 void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out);
 
