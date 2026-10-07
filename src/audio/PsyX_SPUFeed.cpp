@@ -1,0 +1,485 @@
+#include "../PsyX_main.h"
+#include "PsyX_SPUFeed.h"
+
+#include <AL/al.h>
+#include <AL/alc.h>
+#include <AL/alext.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Sizing. The producer pushes once per guest VBL (737.14 frames at the
+ * guest's 59.826 Hz); measured on a windowed run its pushes arrive with gaps
+ * of p50 16.3 ms, p99 18.5 ms and max 45 ms, and the catch-up after a stall
+ * raises the queued depth by up to 3440 frames in one burst. The device
+ * consumes in periods (OpenAL Soft mixes 1024 frames per update). The
+ * depth target is that burst plus one device period plus one VBL's frames:
+ * 3440 + 1024 + 737 = 5201, rounded to 5200 frames (118 ms). */
+#define FEED_RATE          44100
+#define FEED_TARGET        5200
+#define FEED_PERIOD        1024           /* device period, frames */
+#define FEED_FIFO_FRAMES   (FEED_RATE * 2)
+#define FEED_BUFFERS       48
+#define FEED_BUF_FRAMES    256            /* frames per queued device buffer */
+#define FEED_SILENCE_MIN   (2 * FEED_PERIOD) /* queued while no data plays */
+/* Rate estimator: produced over consumed frames per window of consumed
+ * frames, folded into the estimate with weight FEED_RATE_ALPHA. Depth
+ * controller: the depth error over the target, smoothed per pump with
+ * weight FEED_ERR_BETA, trims the ratio proportionally (FEED_KP) and
+ * through an integral (FEED_KI per pump); trim and integral are limited to
+ * FEED_TRIM_MAX. The constants were chosen on a model of the synthetic
+ * device below (drift +-0.5% and +-2.4%, 10 seeds each, 130 s). */
+#define FEED_RATE_WINDOW   (FEED_RATE * 2)
+#define FEED_RATE_ALPHA    0.2
+#define FEED_ERR_BETA      0.2
+#define FEED_KP            0.03
+#define FEED_KI            0.001
+#define FEED_TRIM_MAX      0.02
+
+namespace {
+
+struct Feed {
+	SDL_Mutex* mx = nullptr;
+	/* FIFO of producer frames. pos is the resampler's fractional read
+	 * position past the tail frame; prev is the frame before the tail. */
+	int16_t*  fifo = nullptr;
+	uint32_t  head = 0, tail = 0, count = 0;
+	double    pos = 0.0;
+	int16_t   prev[2] = {0, 0};
+
+	double    ratio = 1.0;   /* input frames per output frame */
+	double    rate = 1.0;    /* producer/device rate estimate */
+	double    nominal = 1.0; /* the producer's nominal rate (the host's speed) */
+	double    err = 0.0;     /* smoothed depth error */
+	double    integ = 0.0;   /* integral trim */
+	int       hold = 0;
+	int       playing = 0;   /* data (not silence) is being queued */
+
+	/* Device: an OpenAL streaming source, or the synthetic device. */
+	ALuint    source = 0;
+	ALuint    buffers[FEED_BUFFERS] = {};
+	int       buf_frames[FEED_BUFFERS] = {};
+	int       buf_busy[FEED_BUFFERS] = {};
+	uint32_t  queue_order[FEED_BUFFERS] = {};  /* busy buffers, oldest first */
+	int       queue_n = 0;
+	int       open = 0;
+
+	int       sim = 0;
+	double    sim_drift = 0.0;
+	uint64_t  sim_rng = 1;
+	double    sim_prod_nominal = 0.0;  /* producer's nominal time, s */
+	double    sim_prod_now = 0.0;      /* time of the latest push, s */
+	double    sim_next_stall = 0.0;
+	double    sim_dev_next = 0.0;      /* device time of the next period, s */
+	int       sim_queued = 0;          /* frames queued to the synthetic device */
+
+	/* Measurement. */
+	uint64_t  pushed = 0, held = 0, overflow = 0, consumed = 0, pulls = 0, underruns = 0, primes = 0;
+	uint64_t  win_pushed0 = 0, win_consumed0 = 0;
+	int       depth_min = 1 << 30;
+	uint32_t  depth_hist[64] = {};     /* depth at a device period, 128-frame bins */
+} g_feed;
+
+int16_t s_fill[FEED_BUF_FRAMES * 2];
+
+uint32_t sim_rand(void)
+{
+	/* xorshift64*: a seeded, platform-independent sequence. */
+	uint64_t x = g_feed.sim_rng;
+	x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+	g_feed.sim_rng = x;
+	return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+}
+
+/** @brief Frames queued at the device and not yet consumed. */
+int device_queued(void)
+{
+	if (g_feed.sim)
+		return g_feed.sim_queued;
+	int q = 0;
+	for (int i = 0; i < g_feed.queue_n; i++)
+		q += g_feed.buf_frames[g_feed.queue_order[i]];
+	ALint off = 0;
+	if (g_feed.queue_n > 0)
+		alGetSourcei(g_feed.source, AL_SAMPLE_OFFSET, &off);
+	return q - off;
+}
+
+/** @brief Record the depth at one device period while playing. */
+void note_depth(int depth)
+{
+	g_feed.pulls++;
+	if (!g_feed.playing) return;
+	if (depth < g_feed.depth_min) g_feed.depth_min = depth;
+	int bin = depth / 128;
+	if (bin < 0) bin = 0;
+	if (bin > 63) bin = 63;
+	g_feed.depth_hist[bin]++;
+}
+
+/** @brief Update the producer/device rate estimate from the frames pushed and consumed over the last window of consumed frames.
+ *
+ * Consumed frames include the silence the device plays while no data is
+ * queued, so the estimate measures the device's clock even while the
+ * producer runs slower than it. */
+void update_rate(void)
+{
+	const uint64_t dc = g_feed.consumed - g_feed.win_consumed0;
+	if (dc < FEED_RATE_WINDOW) return;
+	const uint64_t dp = g_feed.pushed - g_feed.win_pushed0;
+	const double meas = (double)dp / (double)dc;
+	g_feed.rate = g_feed.rate * (1.0 - FEED_RATE_ALPHA) + meas * FEED_RATE_ALPHA;
+	if (g_feed.rate < 0.05) g_feed.rate = 0.05;
+	if (g_feed.rate > 8.0) g_feed.rate = 8.0;
+	g_feed.win_pushed0 = g_feed.pushed;
+	g_feed.win_consumed0 = g_feed.consumed;
+}
+
+/** @brief Restart the rate window (after a hold or a nominal-rate change). */
+void reset_window(void)
+{
+	g_feed.win_pushed0 = g_feed.pushed;
+	g_feed.win_consumed0 = g_feed.consumed;
+}
+
+/** @brief One output frame from the FIFO at the current ratio (4-point cubic Hermite); 0 when fewer than three frames are queued. */
+int resample_frame(int16_t* out)
+{
+	if (g_feed.count < 3) return 0;
+	const uint32_t cap = FEED_FIFO_FRAMES;
+	const int16_t* f = g_feed.fifo;
+	const uint32_t i0 = g_feed.tail, i1 = (i0 + 1) % cap, i2 = (i0 + 2) % cap;
+	const double t = g_feed.pos;
+	for (int c = 0; c < 2; c++)
+	{
+		const double ym1 = g_feed.prev[c], y0 = f[i0 * 2 + c], y1 = f[i1 * 2 + c], y2 = f[i2 * 2 + c];
+		const double c0 = y0;
+		const double c1 = 0.5 * (y1 - ym1);
+		const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+		const double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+		double v = ((c3 * t + c2) * t + c1) * t + c0;
+		if (v > 32767.0) v = 32767.0;
+		if (v < -32768.0) v = -32768.0;
+		out[c] = (int16_t)lrint(v);
+	}
+	g_feed.pos += g_feed.ratio;
+	while (g_feed.pos >= 1.0 && g_feed.count > 0)
+	{
+		g_feed.prev[0] = f[g_feed.tail * 2 + 0];
+		g_feed.prev[1] = f[g_feed.tail * 2 + 1];
+		g_feed.tail = (g_feed.tail + 1) % cap;
+		g_feed.count--;
+		g_feed.pos -= 1.0;
+	}
+	return 1;
+}
+
+/** @brief Set the resampling ratio: the rate estimate trimmed by the smoothed depth error (proportional and integral, each limited to FEED_TRIM_MAX). */
+void update_ratio(int depth)
+{
+	if (g_feed.playing)
+	{
+		const double e = (double)(depth - FEED_TARGET) / (double)FEED_TARGET;
+		g_feed.err = g_feed.err * (1.0 - FEED_ERR_BETA) + e * FEED_ERR_BETA;
+		g_feed.integ += FEED_KI * g_feed.err;
+		if (g_feed.integ > FEED_TRIM_MAX) g_feed.integ = FEED_TRIM_MAX;
+		if (g_feed.integ < -FEED_TRIM_MAX) g_feed.integ = -FEED_TRIM_MAX;
+	}
+	double trim = FEED_KP * g_feed.err + g_feed.integ;
+	if (trim > FEED_TRIM_MAX) trim = FEED_TRIM_MAX;
+	if (trim < -FEED_TRIM_MAX) trim = -FEED_TRIM_MAX;
+	g_feed.ratio = g_feed.rate * (1.0 + trim);
+	if (g_feed.ratio < 0.05) g_feed.ratio = 0.05;
+	if (g_feed.ratio > 8.0) g_feed.ratio = 8.0;
+}
+
+/** @brief Queue one device buffer of `n` frames from s_fill (OpenAL only); 0 when no buffer is free. */
+int queue_al(int n)
+{
+	int slot = -1;
+	for (int i = 0; i < FEED_BUFFERS; i++)
+		if (!g_feed.buf_busy[i]) { slot = i; break; }
+	if (slot < 0) return 0;
+	alBufferData(g_feed.buffers[slot], AL_FORMAT_STEREO16, s_fill, n * 4, FEED_RATE);
+	alSourceQueueBuffers(g_feed.source, 1, &g_feed.buffers[slot]);
+	g_feed.buf_busy[slot] = 1;
+	g_feed.buf_frames[slot] = n;
+	g_feed.queue_order[g_feed.queue_n++] = (uint32_t)slot;
+	return 1;
+}
+
+/** @brief Queue resampled data up to the target depth, start data once the FIFO holds the target, and keep the device fed with silence while no data plays.
+ *
+ * The device never runs dry: while data is not playing (startup, a hold,
+ * after an underrun) silence keeps FEED_SILENCE_MIN queued, so the frames
+ * it consumes keep measuring its clock. */
+void refill(void)
+{
+	int queued = device_queued();
+	update_ratio(queued + (int)(g_feed.count / g_feed.ratio));
+	if (!g_feed.playing && !g_feed.hold && (double)g_feed.count / g_feed.ratio >= FEED_TARGET)
+	{
+		g_feed.playing = 1;
+		g_feed.primes++;
+		g_feed.err = 0.0;
+	}
+	if (g_feed.playing)
+	{
+		while (queued < FEED_TARGET + FEED_BUF_FRAMES)
+		{
+			int n = 0;
+			while (n < FEED_BUF_FRAMES && resample_frame(s_fill + n * 2))
+				n++;
+			if (n == 0) break;
+			if (g_feed.sim)
+				g_feed.sim_queued += n;
+			else if (!queue_al(n))
+				break;
+			queued += n;
+			if (n < FEED_BUF_FRAMES) break;
+		}
+	}
+	else if (!g_feed.sim)
+	{
+		memset(s_fill, 0, sizeof(s_fill));
+		while (queued < FEED_SILENCE_MIN && queue_al(FEED_BUF_FRAMES))
+			queued += FEED_BUF_FRAMES;
+	}
+	if (!g_feed.sim && g_feed.queue_n > 0)
+	{
+		ALint state = AL_STOPPED;
+		alGetSourcei(g_feed.source, AL_SOURCE_STATE, &state);
+		if (state != AL_PLAYING)
+			alSourcePlay(g_feed.source);
+	}
+}
+
+/** @brief The device found less data than it consumes: stop data (the next data starts from the target again) and count an underrun unless held. */
+void starve(void)
+{
+	if (!g_feed.playing) return;
+	g_feed.playing = 0;
+	if (!g_feed.hold)
+		g_feed.underruns++;
+}
+
+/** @brief Reclaim the OpenAL buffers the source has processed, counting their frames as consumed; a source found stopped, or a data queue under one period, starves. */
+void reclaim_al(void)
+{
+	ALint processed = 0;
+	alGetSourcei(g_feed.source, AL_BUFFERS_PROCESSED, &processed);
+	while (processed-- > 0 && g_feed.queue_n > 0)
+	{
+		ALuint b = 0;
+		alSourceUnqueueBuffers(g_feed.source, 1, &b);
+		const uint32_t slot = g_feed.queue_order[0];
+		memmove(g_feed.queue_order, g_feed.queue_order + 1, (size_t)(g_feed.queue_n - 1) * sizeof(uint32_t));
+		g_feed.queue_n--;
+		g_feed.consumed += (uint64_t)g_feed.buf_frames[slot];
+		g_feed.buf_busy[slot] = 0;
+		note_depth(device_queued());
+	}
+	ALint state = AL_STOPPED;
+	alGetSourcei(g_feed.source, AL_SOURCE_STATE, &state);
+	if (g_feed.queue_n == 0 || state != AL_PLAYING)
+		starve();
+}
+
+/** @brief Run the synthetic device's periods up to the producer's current time: each consumes FEED_PERIOD frames, the shortfall played as silence; a short period while data plays starves. */
+void sim_advance(void)
+{
+	const double period = (double)FEED_PERIOD / (FEED_RATE * (1.0 + g_feed.sim_drift));
+	while (g_feed.sim_dev_next <= g_feed.sim_prod_now)
+	{
+		g_feed.sim_dev_next += period;
+		if (g_feed.sim_queued >= FEED_PERIOD)
+			g_feed.sim_queued -= FEED_PERIOD;
+		else
+		{
+			g_feed.sim_queued = 0;
+			starve();
+		}
+		g_feed.consumed += FEED_PERIOD;
+		note_depth(g_feed.sim_queued);
+	}
+}
+
+/** @brief Advance the synthetic producer clock for `n` pushed frames: nominal time at 44.1 kHz, delayed by a 45 ms stall every 1.5-2.5 s (the pushes after it arrive at once until the schedule is met) and 0-1 ms jitter otherwise. */
+void sim_producer_step(int n)
+{
+	g_feed.sim_prod_nominal += (double)n / FEED_RATE;
+	double t = g_feed.sim_prod_nominal + (double)(sim_rand() % 1000) * 1e-6;
+	if (g_feed.sim_prod_nominal >= g_feed.sim_next_stall)
+	{
+		t = g_feed.sim_prod_nominal + 0.045;
+		g_feed.sim_next_stall = g_feed.sim_prod_nominal + 1.5 + (double)(sim_rand() % 1000) * 1e-3;
+	}
+	if (t < g_feed.sim_prod_now)
+		t = g_feed.sim_prod_now;   /* a delayed push holds the ones behind it */
+	g_feed.sim_prod_now = t;
+}
+
+} // namespace
+
+extern "C" int PsyX_SPUFeed_Open(void)
+{
+	if (!g_feed.mx) g_feed.mx = SDL_CreateMutex();
+	if (!g_feed.fifo) g_feed.fifo = (int16_t*)calloc(FEED_FIFO_FRAMES * 2, sizeof(int16_t));
+	if (g_feed.open || g_feed.sim) return 1;
+	alGenSources(1, &g_feed.source);
+	alGenBuffers(FEED_BUFFERS, g_feed.buffers);
+	if (alGetError() != AL_NO_ERROR) return 0;
+	alSourcei(g_feed.source, AL_SOURCE_RELATIVE, AL_TRUE);
+	if (alIsExtensionPresent("AL_SOFT_direct_channels"))
+		alSourcei(g_feed.source, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
+	alSourcef(g_feed.source, AL_GAIN, 1.0f);
+	g_feed.open = 1;
+	return 1;
+}
+
+extern "C" void PsyX_SPUFeed_Close(void)
+{
+	if (!g_feed.open) return;
+	alSourceStop(g_feed.source);
+	alSourcei(g_feed.source, AL_BUFFER, 0);
+	alDeleteSources(1, &g_feed.source);
+	alDeleteBuffers(FEED_BUFFERS, g_feed.buffers);
+	memset(g_feed.buf_busy, 0, sizeof(g_feed.buf_busy));
+	g_feed.queue_n = 0;
+	g_feed.open = 0;
+	g_feed.playing = 0;
+}
+
+extern "C" void PsyX_SPUFeed_Simulate(double drift, unsigned int seed)
+{
+	if (!g_feed.mx) g_feed.mx = SDL_CreateMutex();
+	if (!g_feed.fifo) g_feed.fifo = (int16_t*)calloc(FEED_FIFO_FRAMES * 2, sizeof(int16_t));
+	g_feed.sim = 1;
+	g_feed.sim_drift = drift;
+	g_feed.sim_rng = seed ? seed : 1;
+	g_feed.sim_next_stall = 1.0;
+}
+
+extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
+{
+	if (!g_feed.mx || !frames || n <= 0 || (!g_feed.open && !g_feed.sim)) return;
+	SDL_LockMutex(g_feed.mx);
+	if (g_feed.hold)
+	{
+		g_feed.held += (uint64_t)n;
+		SDL_UnlockMutex(g_feed.mx);
+		return;
+	}
+	if (g_feed.sim)
+	{
+		sim_producer_step(n);
+		sim_advance();
+	}
+	for (int i = 0; i < n; i++)
+	{
+		if (g_feed.count >= FEED_FIFO_FRAMES)
+		{
+			g_feed.tail = (g_feed.tail + 1) % FEED_FIFO_FRAMES;
+			g_feed.count--;
+			g_feed.overflow++;
+		}
+		g_feed.fifo[g_feed.head * 2 + 0] = frames[i * 2 + 0];
+		g_feed.fifo[g_feed.head * 2 + 1] = frames[i * 2 + 1];
+		g_feed.head = (g_feed.head + 1) % FEED_FIFO_FRAMES;
+		g_feed.count++;
+	}
+	g_feed.pushed += (uint64_t)n;
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_Pump(void)
+{
+	if (!g_feed.mx || (!g_feed.open && !g_feed.sim)) return;
+	SDL_LockMutex(g_feed.mx);
+	if (g_feed.sim)
+		sim_advance();
+	else
+		reclaim_al();
+	update_rate();
+	refill();
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_SetHold(int on)
+{
+	if (!g_feed.mx) return;
+	SDL_LockMutex(g_feed.mx);
+	on = on ? 1 : 0;
+	if (on != g_feed.hold)
+	{
+		g_feed.hold = on;
+		/* Data restarts from the target after a hold either way; the
+		 * device plays out what it holds, then silence. */
+		g_feed.playing = 0;
+		if (!on)
+		{
+			/* Restart from silence: the frames left from before the hold
+			 * belong to a timeline the device has already moved past. */
+			g_feed.count = 0;
+			g_feed.tail = g_feed.head;
+			g_feed.pos = 0.0;
+			reset_window();
+			if (g_feed.sim)
+			{
+				g_feed.sim_prod_nominal = g_feed.sim_prod_now = g_feed.sim_dev_next;
+			}
+		}
+	}
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_SetNominalRate(double rate)
+{
+	if (!g_feed.mx || rate <= 0.0) return;
+	SDL_LockMutex(g_feed.mx);
+	if (rate != g_feed.nominal)
+	{
+		g_feed.nominal = rate;
+		g_feed.rate = rate;
+		g_feed.integ = 0.0;
+		reset_window();
+	}
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	if (!g_feed.mx) return;
+	SDL_LockMutex(g_feed.mx);
+	out->pushed = g_feed.pushed;
+	out->held = g_feed.held;
+	out->overflow = g_feed.overflow;
+	out->consumed = g_feed.consumed;
+	out->pulls = g_feed.pulls;
+	out->underruns = g_feed.underruns;
+	out->primes = g_feed.primes;
+	out->target = FEED_TARGET;
+	out->depth_min = g_feed.depth_min == (1 << 30) ? -1 : g_feed.depth_min;
+	uint64_t total = 0;
+	for (int i = 0; i < 64; i++) total += g_feed.depth_hist[i];
+	const double qs[3] = { 0.01, 0.50, 0.99 };
+	int* dst[3] = { &out->depth_p01, &out->depth_p50, &out->depth_p99 };
+	for (int q = 0; q < 3; q++)
+	{
+		*dst[q] = -1;
+		if (!total) continue;
+		uint64_t acc = 0;
+		const uint64_t want = (uint64_t)ceil(qs[q] * (double)total);
+		for (int i = 0; i < 64; i++)
+		{
+			acc += g_feed.depth_hist[i];
+			if (acc >= want) { *dst[q] = i * 128; break; }
+		}
+	}
+	out->ratio = g_feed.ratio;
+	out->rate = g_feed.rate;
+	SDL_UnlockMutex(g_feed.mx);
+}
