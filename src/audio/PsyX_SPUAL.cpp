@@ -974,6 +974,11 @@ static void SPUAL_Noise_Tick(void)
 }
 
 static unsigned long long s_reverbTicks = 0;   // 22.05 kHz reverb cycles run
+/* Engagement of the features no thunked libspu call sets by default:
+ * voice samples rendered from the noise generator, voice samples whose
+ * pitch step pitch modulation scaled, samples in which a volume sweep ran
+ * (voice or main), samples a voice fed the reverb input. */
+static unsigned long long s_featNoise = 0, s_featPmon = 0, s_featSweep = 0, s_featReverbIn = 0;
 
 /** @brief Byte address of a reverb buffer word: BufferAddress plus a register offset (8-byte units) plus `bytes`, wrapped within ESA..7FFFEh. */
 static uint32_t SPUAL_Reverb_Addr(uint32_t reg, int bytes)
@@ -1203,6 +1208,223 @@ static struct
 } s_specSave;
 static int s_cdHadData = 0;
 
+// ─── Host inputs ───────────────────────────────────────────────────
+
+/* Host sound mixed into the render after the SPU main volume: sounds a host
+ * adds to the console's output (one-shot clips, a replacement music stream).
+ * They advance per output sample in guest time like the SPU, so the device,
+ * a recorder and a dump receive one mix. Host data, not saved state: a
+ * discarded speculation rewinds them to its start. */
+#define SPUAL_HOST_BUFFERS 256
+#define SPUAL_HOST_VOICES  8
+typedef struct { short* pcm; int frames; int channels; unsigned int rate; } SPUALHostBuffer;
+typedef struct { int buf; int64_t pos; uint32_t step; float gain; } SPUALHostVoice;   /* buf 0: idle */
+static SPUALHostBuffer s_hostBuf[SPUAL_HOST_BUFFERS];   /* index 0 unused */
+static int s_hostBufCount = 1;
+static SPUALHostVoice s_hostVoice[SPUAL_HOST_VOICES];
+static unsigned s_hostNext = 0;
+static unsigned long long s_hostPlays = 0, s_hostFrames = 0;
+
+/* The stream: frames at their own rate in a ring, read through a linear
+ * resampler at rate/44100 per output sample. Frames read while speculating
+ * keep their slots until the speculation ends. */
+#define SPUAL_HSTREAM_FRAMES 65536
+static int16_t  s_hsRing[SPUAL_HSTREAM_FRAMES * 2];
+static uint32_t s_hsHead = 0, s_hsTail = 0, s_hsCount = 0, s_hsSpecRead = 0, s_hsClears = 0;
+static int      s_hsChannels = 2;
+static uint32_t s_hsStep = 1u << 16;   /* input frames per output frame, 16.16 */
+static uint32_t s_hsFrac = 0;
+static int16_t  s_hsPrev[2] = {0, 0};
+static float    s_hsGain = 1.0f;
+static unsigned long long s_hsFramesOut = 0;
+
+static struct
+{
+	SPUALHostVoice voice[SPUAL_HOST_VOICES];
+	unsigned next;
+	uint32_t hs_tail, hs_frac, hs_clears;
+	int16_t hs_prev[2];
+} s_hostSpec;
+
+extern "C" int PsyX_SPUAL_HostBufferCreate(const short* pcm, int frames, int channels, unsigned int rate)
+{
+	if (!pcm || frames <= 0 || (channels != 1 && channels != 2) || rate == 0) return 0;
+	if (s_hostBufCount >= SPUAL_HOST_BUFFERS) return 0;
+	short* copy = (short*)malloc((size_t)frames * (size_t)channels * sizeof(short));
+	if (!copy) return 0;
+	memcpy(copy, pcm, (size_t)frames * (size_t)channels * sizeof(short));
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	const int id = s_hostBufCount++;
+	s_hostBuf[id].pcm = copy;
+	s_hostBuf[id].frames = frames;
+	s_hostBuf[id].channels = channels;
+	s_hostBuf[id].rate = rate;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+	return id;
+}
+
+extern "C" int PsyX_SPUAL_HostPlay(int buffer, float gain, int persist)
+{
+	if (buffer <= 0 || buffer >= s_hostBufCount || !g_SpuMutex) return -1;
+	SDL_LockMutex(g_SpuMutex);
+	int pick = -1;
+	for (int i = 0; i < SPUAL_HOST_VOICES; i++)
+		if (!s_hostVoice[i].buf) { pick = i; break; }
+	if (pick < 0) pick = (int)(s_hostNext++ % SPUAL_HOST_VOICES);
+	s_hostVoice[pick].buf = buffer;
+	s_hostVoice[pick].pos = 0;
+	s_hostVoice[pick].step = (uint32_t)(((uint64_t)s_hostBuf[buffer].rate << 16) / 44100u);
+	s_hostVoice[pick].gain = gain;
+	/* A play the host makes outside the speculated timeline (persist)
+	 * survives the speculation's rewind: it is entered in the saved
+	 * positions too, starting there. */
+	if (persist && s_speculating)
+		s_hostSpec.voice[pick] = s_hostVoice[pick];
+	s_hostPlays++;
+	SDL_UnlockMutex(g_SpuMutex);
+	return 0;
+}
+
+extern "C" void PsyX_SPUAL_HostStopAll(void)
+{
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	for (int i = 0; i < SPUAL_HOST_VOICES; i++) s_hostVoice[i].buf = 0;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+}
+
+extern "C" void PsyX_SPUAL_HostStreamStart(int channels, unsigned int rate)
+{
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	s_hsHead = s_hsTail = s_hsCount = s_hsSpecRead = 0;
+	s_hsClears++;
+	s_hsChannels = channels == 1 ? 1 : 2;
+	s_hsStep = (uint32_t)(((uint64_t)(rate ? rate : 44100u) << 16) / 44100u);
+	s_hsFrac = 0;
+	s_hsPrev[0] = s_hsPrev[1] = 0;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+}
+
+extern "C" void PsyX_SPUAL_HostStreamStop(void)
+{
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	s_hsHead = s_hsTail = s_hsCount = s_hsSpecRead = 0;
+	s_hsClears++;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+}
+
+extern "C" int PsyX_SPUAL_HostStreamSpace(void)
+{
+	return SPUAL_HSTREAM_FRAMES - (int)s_hsCount - (int)s_hsSpecRead;
+}
+
+extern "C" int PsyX_SPUAL_HostStreamPush(const short* pcm, int frames)
+{
+	if (!pcm || frames <= 0) return 0;
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	int n = 0;
+	for (; n < frames && s_hsCount + s_hsSpecRead < SPUAL_HSTREAM_FRAMES; n++)
+	{
+		const short l = pcm[n * s_hsChannels];
+		s_hsRing[s_hsHead * 2 + 0] = l;
+		s_hsRing[s_hsHead * 2 + 1] = s_hsChannels == 2 ? pcm[n * 2 + 1] : l;
+		s_hsHead = (s_hsHead + 1) % SPUAL_HSTREAM_FRAMES;
+		s_hsCount++;
+	}
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+	return n;
+}
+
+extern "C" void PsyX_SPUAL_HostStreamSetGain(float gain)
+{
+	s_hsGain = gain < 0.0f ? 0.0f : gain;
+}
+
+extern "C" void PsyX_SPUAL_HostStats(unsigned long long* plays, unsigned long long* clip_frames,
+                                     unsigned long long* stream_frames)
+{
+	if (plays) *plays = s_hostPlays;
+	if (clip_frames) *clip_frames = s_hostFrames;
+	if (stream_frames) *stream_frames = s_hsFramesOut;
+}
+
+/** @brief The host inputs' contribution to one output frame: every playing clip at its gain (linear interpolation at the clip's rate) plus the stream frame, advancing each by one output sample.
+ * @param l Left sum, added to.
+ * @param r Right sum, added to.
+ * @param speculating The frame belongs to a speculation (stream reads keep their slots). */
+static void SPUAL_Host_Sample(int32_t* l, int32_t* r, int speculating)
+{
+	for (int i = 0; i < SPUAL_HOST_VOICES; i++)
+	{
+		SPUALHostVoice* v = &s_hostVoice[i];
+		if (!v->buf) continue;
+		const SPUALHostBuffer* b = &s_hostBuf[v->buf];
+		const int64_t idx = v->pos >> 16;
+		if (idx >= b->frames) { v->buf = 0; continue; }
+		const int32_t f = (int32_t)(v->pos & 0xFFFF);
+		for (int c = 0; c < 2; c++)
+		{
+			const int ch = b->channels == 2 ? c : 0;
+			const int32_t a = b->pcm[idx * b->channels + ch];
+			const int32_t n = idx + 1 < b->frames ? b->pcm[(idx + 1) * b->channels + ch] : a;
+			const int32_t s = a + (((n - a) * f) >> 16);
+			*(c ? r : l) += (int32_t)((float)s * v->gain);
+		}
+		v->pos += v->step;
+		s_hostFrames++;
+	}
+	if (s_hsCount == 0) return;
+	const int32_t f = (int32_t)s_hsFrac;
+	for (int c = 0; c < 2; c++)
+	{
+		const int32_t a = s_hsPrev[c];
+		const int32_t n = s_hsRing[s_hsTail * 2 + c];
+		*(c ? r : l) += (int32_t)((float)(a + (((n - a) * f) >> 16)) * s_hsGain);
+	}
+	s_hsFramesOut++;
+	s_hsFrac += s_hsStep;
+	while (s_hsFrac >= (1u << 16) && s_hsCount > 0)
+	{
+		s_hsFrac -= 1u << 16;
+		s_hsPrev[0] = s_hsRing[s_hsTail * 2 + 0];
+		s_hsPrev[1] = s_hsRing[s_hsTail * 2 + 1];
+		s_hsTail = (s_hsTail + 1) % SPUAL_HSTREAM_FRAMES;
+		s_hsCount--;
+		if (speculating) s_hsSpecRead++;
+	}
+}
+
+/** @brief Save the host inputs' read positions at a speculation's start. */
+static void SPUAL_Host_SpecBegin(void)
+{
+	memcpy(s_hostSpec.voice, s_hostVoice, sizeof(s_hostVoice));
+	s_hostSpec.next = s_hostNext;
+	s_hostSpec.hs_tail = s_hsTail;
+	s_hostSpec.hs_frac = s_hsFrac;
+	s_hostSpec.hs_clears = s_hsClears;
+	s_hostSpec.hs_prev[0] = s_hsPrev[0];
+	s_hostSpec.hs_prev[1] = s_hsPrev[1];
+	s_hsSpecRead = 0;
+}
+
+/** @brief End a speculation: a discarded one rewinds the clips and, unless the stream restarted meanwhile, the stream's read side. */
+static void SPUAL_Host_SpecEnd(int commit)
+{
+	if (!commit)
+	{
+		memcpy(s_hostVoice, s_hostSpec.voice, sizeof(s_hostVoice));
+		s_hostNext = s_hostSpec.next;
+		if (s_hsClears == s_hostSpec.hs_clears)
+		{
+			s_hsTail = s_hostSpec.hs_tail;
+			s_hsCount += s_hsSpecRead;
+			s_hsFrac = s_hostSpec.hs_frac;
+			s_hsPrev[0] = s_hostSpec.hs_prev[0];
+			s_hsPrev[1] = s_hostSpec.hs_prev[1];
+		}
+	}
+	s_hsSpecRead = 0;
+}
+
 /** @brief Advance a running voice by one output sample: the head by its pitch step, then the envelope; the voice ends with ENVX 0 when the head leaves an END block without REPEAT.
  *
  * psx-spx "Pitch Counter": Step = VxPitch; with PMON set (voice > 0) Step =
@@ -1220,6 +1442,7 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
 		step = (int32_t)(int16_t)(uint16_t)step;
 		step = (step * factor) >> 15;
 		step &= 0xFFFF;
+		s_featPmon++;
 	}
 	if (step > 0x3FFF)
 		step = 0x4000;
@@ -1252,7 +1475,8 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
  * (times AVOL SAR 15) and the reverb output join the sum, which saturates
  * to 16 bits and takes the main volume. The accumulator width and the
  * saturation points of the voice sum are not documented; the sum is
- * 32-bit and saturates once.
+ * 32-bit and saturates once. The host inputs (PsyX_SPUAL_Host*) add after
+ * the main volume, and the frame saturates again.
  * @param out Receives the left and right sample. */
 static void SPUAL_RenderSample(int16_t* out)
 {
@@ -1266,7 +1490,10 @@ static void SPUAL_RenderSample(int16_t* out)
 			int32_t s;
 			const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
 			if (s_common.non & (1u << i))
+			{
 				s = s_common.noise_level;
+				s_featNoise++;
+			}
 			else if (p)
 				s = SPUAL_Override_At(p, v->ov_pos);
 			else
@@ -1281,6 +1508,7 @@ static void SPUAL_RenderSample(int16_t* out)
 			{
 				revL += l;
 				revR += r;
+				s_featReverbIn++;
 			}
 			SPUAL_Voice_Step(v, i);
 		}
@@ -1288,7 +1516,10 @@ static void SPUAL_RenderSample(int16_t* out)
 			v->out = 0;
 		for (int c = 0; c < 2; c++)
 			if (v->vol_sweep_on[c])
+			{
 				SPUAL_Sweep_Tick(&v->vol_sweep[c], &v->vol_cur[c]);
+				s_featSweep++;
+			}
 		if (v->key_on_pending)
 			SPUAL_Voice_KeyOn(v);
 	}
@@ -1342,11 +1573,16 @@ static void SPUAL_RenderSample(int16_t* out)
 	sumL += wl;
 	sumR += wr;
 
-	out[0] = (int16_t)SPUAL_Clamp16((SPUAL_Clamp16(sumL) * s_common.mvol_cur[0]) >> 15);
-	out[1] = (int16_t)SPUAL_Clamp16((SPUAL_Clamp16(sumR) * s_common.mvol_cur[1]) >> 15);
+	int32_t hl = 0, hr = 0;
+	SPUAL_Host_Sample(&hl, &hr, s_speculating);
+	out[0] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumL) * s_common.mvol_cur[0]) >> 15) + hl);
+	out[1] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumR) * s_common.mvol_cur[1]) >> 15) + hr);
 	for (int c = 0; c < 2; c++)
 		if (s_common.mvol_sweep_on[c])
+		{
 			SPUAL_Sweep_Tick(&s_common.mvol_sweep[c], &s_common.mvol_cur[c]);
+			s_featSweep++;
+		}
 }
 
 // ─── Output sinks: capture ring, speculation buffer, device feed ───
@@ -1446,6 +1682,7 @@ extern "C" void PsyX_SPUAL_Speculate(int on, int commit)
 		s_specSave.had_data = s_cdHadData;
 		memcpy(s_specSave.orphans, s_orphans, sizeof(s_orphans));
 		s_specSave.orphan_next = s_orphanNext;
+		SPUAL_Host_SpecBegin();
 	}
 	else if (s_speculating)
 	{
@@ -1465,6 +1702,7 @@ extern "C" void PsyX_SPUAL_Speculate(int on, int commit)
 			memcpy(s_orphans, s_specSave.orphans, sizeof(s_orphans));
 			s_orphanNext = s_specSave.orphan_next;
 		}
+		SPUAL_Host_SpecEnd(commit);
 		s_cdSpecRead = 0;
 		s_specCount = 0;
 	}
@@ -1531,6 +1769,17 @@ extern "C" int PsyX_SPUAL_CaptureActive(void)
 extern "C" unsigned long long PsyX_SPUAL_ReverbTicks(void)
 {
 	return s_reverbTicks;
+}
+
+extern "C" void PsyX_SPUAL_FeatureStats(unsigned long long* reverb_cycles, unsigned long long* reverb_in,
+                                        unsigned long long* noise, unsigned long long* pmon,
+                                        unsigned long long* sweep)
+{
+	if (reverb_cycles) *reverb_cycles = s_reverbTicks;
+	if (reverb_in) *reverb_in = s_featReverbIn;
+	if (noise) *noise = s_featNoise;
+	if (pmon) *pmon = s_featPmon;
+	if (sweep) *sweep = s_featSweep;
 }
 
 // ─── Device and lifetime ───────────────────────────────────────────

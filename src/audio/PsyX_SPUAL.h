@@ -58,6 +58,24 @@ extern int PsyX_SPUAL_CaptureActive(void);
 /* SPU-wide registers (libspu SpuSetCommonAttr): main volume and its mode,
  * CD input volume, CD input and CD reverb enables. */
 extern void PsyX_SPUAL_SetCommonAttr(const SpuCommonAttr* attr);
+/* Host inputs: host sound added to the SPU's output after its main volume,
+ * advanced per output sample in guest time so the device, a recorder and a
+ * dump share one mix. Clips: BufferCreate copies PCM (mono or stereo at any
+ * rate) and returns an id (0 on failure); HostPlay starts it once at a
+ * linear gain on one of eight clip voices (the oldest is taken when all
+ * play); `persist` keeps a play made outside the guest timeline (a present
+ * hook) through a discarded speculation, which otherwise drops it. Stream: one stream of frames at its own rate (Start sets the
+ * format and empties it), pushed as space allows, at a linear gain. */
+extern int  PsyX_SPUAL_HostBufferCreate(const short* pcm, int frames, int channels, unsigned int rate);
+extern int  PsyX_SPUAL_HostPlay(int buffer, float gain, int persist);
+extern void PsyX_SPUAL_HostStopAll(void);
+extern void PsyX_SPUAL_HostStreamStart(int channels, unsigned int rate);
+extern void PsyX_SPUAL_HostStreamStop(void);
+extern int  PsyX_SPUAL_HostStreamSpace(void);
+extern int  PsyX_SPUAL_HostStreamPush(const short* pcm, int frames);
+extern void PsyX_SPUAL_HostStreamSetGain(float gain);
+extern void PsyX_SPUAL_HostStats(unsigned long long* plays, unsigned long long* clip_frames,
+                                 unsigned long long* stream_frames);
 /* Main volume as a linear gain (current levels, full scale 8000h). */
 extern float PsyX_SPUAL_GetMasterVolume(void);
 /* Reverb unit registers: the 32 at 1F801DC0h..1F801DFEh in order, EVOLL,
@@ -69,6 +87,12 @@ extern void PsyX_SPUAL_SetNoisePitchMod(int noise_step, int noise_shift,
                                         unsigned int non_mask, unsigned int pmon_mask);
 /* 22.05 kHz reverb cycles run (0 while the unit is off). */
 extern unsigned long long PsyX_SPUAL_ReverbTicks(void);
+/* Engagement counters: reverb cycles run, voice samples fed to the reverb
+ * input, voice samples rendered from noise, voice samples with a
+ * pitch-modulated step, samples in which a volume sweep ran. */
+extern void PsyX_SPUAL_FeatureStats(unsigned long long* reverb_cycles, unsigned long long* reverb_in,
+                                    unsigned long long* noise, unsigned long long* pmon,
+                                    unsigned long long* sweep);
 
 /* CD audio input: 44.1 kHz frames the CD decoder hands the SPU (mono or
  * stereo), consumed one per output sample while the input is enabled,
