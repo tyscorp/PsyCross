@@ -442,6 +442,23 @@ const int s_spuVoiceCount = 24;
 
 SPUALVoice	g_SpuVoices[s_spuVoiceCount];
 
+// ─── Envelope generator (psx-spx) ──────────────────────────────────
+//
+// Register fields, psx-spx "SPU Volume and ADSR Generator":
+//   ADSR1 bit 15    : attack mode       (0=linear, 1=exponential)
+//   ADSR1 bits 14-10: attack shift      (0..1Fh)
+//   ADSR1 bits  9-8 : attack step       (0..3 = +7,+6,+5,+4)
+//   ADSR1 bits  7-4 : decay shift       (0..0Fh; step fixed -8, mode fixed exponential)
+//   ADSR1 bits  3-0 : sustain level     (level = (N+1)*800h)
+//   ADSR2 bit 15    : sustain mode      (0=linear, 1=exponential)
+//   ADSR2 bit 14    : sustain direction (0=increase, 1=decrease)
+//   ADSR2 bits 12-8 : sustain shift     (0..1Fh)
+//   ADSR2 bits  7-6 : sustain step      (0..3 = +7..+4, or -8..-5 decreasing)
+//   ADSR2 bit  5    : release mode      (0=linear, 1=exponential)
+//   ADSR2 bits  4-0 : release shift     (0..1Fh; step fixed -8)
+
+// ─── Voice ADSR phase machine ──────────────────────────────────────
+
 /* The voice's envelope is the PsyX_SPUEnv generator above. adsr_phase and
  * adsr_volume mirror its phase and level after every call; the voice code
  * stores phase off when a one-shot sample ends, which silences the
