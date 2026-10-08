@@ -6,15 +6,17 @@
  * equivalent path (its "XA" branch in CdSync advances a sector counter and
  * discards bytes). This file provides the decode and the hand-over.
  *
- * Pump model: the caller (typically psyq_CdSync) invokes PsyX_XA_Pump();
- * it reads sectors from g_imageFile at the playhead, decodes matching audio
- * sectors and pushes their 44.1 kHz frames into the SPU's CD input
- * (PsyX_SPUAL_CDInputPush), which holds six sectors. The SPU consumes one
- * frame per output sample, so the playhead advances as the SPU renders.
- * Sectors that don't match the filter (or aren't audio) only advance the
- * playhead. The CD input is a stream: a pump made while the SPU speculates
- * fills it early with the same frames, and a discarded speculation rewinds
- * only its read side.
+ * Pump model: the caller owns the drive head and calls PsyX_XA_PumpTo()
+ * with the LBA the head has read up to and the head's position at the
+ * render's current output sample. Every sector before that LBA is read from
+ * g_imageFile; a matching audio sector is decoded and its 44.1 kHz frames
+ * pushed to the SPU's CD input (PsyX_SPUAL_CDInputPush), placed so that its
+ * first frame plays when the head finishes reading the sector: silence
+ * fills a gap ahead of it, and frames the render has already passed are
+ * dropped. The decoder therefore advances with the head whether or not the
+ * render consumes. A push made while the SPU speculates stays in the input;
+ * a discarded speculation rewinds only the input's read side, and the head
+ * position the caller passes rewinds with it.
  */
 
 #include "PsyX_XA.h"
@@ -48,7 +50,19 @@ static const int kReadSourceXA = 1;   /* PSYX_CDFS_READ_XA in psx/libcd.h */
 namespace {
 
 constexpr int kSectorSize    = 2352;
-constexpr int kPumpBatch     = 8;     /* sectors per pump call default */
+/* A head further than this many sectors past the decoder (a stream started
+ * late, or the head moved under a rewind) restarts the decode
+ * kWarmSectors before the head, the ADPCM history and the interpolator
+ * rebuilt from those sectors, whose frames play before the render position
+ * and are dropped. */
+constexpr int kCatchUpSectors = 48;
+constexpr int kWarmSectors    = 24;
+/* Placement tolerance: a sector whose first frame lands within this many
+ * frames of the input's end is appended as it is. */
+constexpr int kAlignFrames    = 64;
+/* Frames pushed beyond the input's end by more than this (the render
+ * position moved back under a rewind) restart the decode at the head. */
+constexpr int kRewindFrames   = 2 * 2352;
 /* 44.1 kHz frames one sector yields at most: 18 groups x 8 blocks x 28
  * samples, mono at 18900 Hz doubled to 37800 Hz, times 7/6, plus slack. */
 constexpr int kSectorFramesMax = 4032 * 2 * 7 / 6 + 16;
@@ -61,7 +75,12 @@ struct XAState {
     bool     initialized = false;
     bool     active      = false;
 
-    int      playhead    = 0;     /* absolute LBA */
+    int      playhead    = 0;     /* absolute LBA of the next sector read */
+    int      start_lba   = 0;     /* the stream's first LBA */
+    /* The head position (in frames) at which the frames pushed so far end;
+     * valid once a push was made. */
+    long long out_end_f  = 0;
+    bool     out_valid   = false;
     int      filter_file = -1;
     int      filter_chan = -1;
 
@@ -85,6 +104,11 @@ struct XAState {
     int16_t  zz_ring[2][32] = {};
     int      zz_pos     = 0;
     int      zz_sixstep = 6;
+
+    /* Engagement counters: sectors decoded, silence frames inserted ahead
+     * of a sector, frames dropped as already passed, frames the input
+     * refused, decode restarts. */
+    unsigned long long n_sectors = 0, n_silence = 0, n_late = 0, n_refused = 0, n_reseek = 0;
 } g_xa;
 
 inline int16_t clamp16(int32_t v) {
@@ -331,6 +355,8 @@ extern "C" void PsyX_XA_Start(int sector, int file, int chan)
     if (!g_xa.initialized) PsyX_XA_Init();
     PsyX_XA_Stop();
     g_xa.playhead    = sector;
+    g_xa.start_lba   = sector;
+    g_xa.out_valid   = false;
     zigzag_reset();
     g_xa.filter_file = file;
     g_xa.filter_chan = chan;
@@ -363,11 +389,72 @@ extern "C" void PsyX_XA_ForceGain(float linear_gain)
 }
 
 
-extern "C" void PsyX_XA_Pump(int maxSectors)
+/** @brief Restart the decode at `lba` (not before the stream's start) with the ADPCM history and the interpolator cleared.
+ *
+ * @param lba The first sector to read. */
+static void PsyX_XA_Reseek(int lba)
+{
+    g_xa.playhead = lba < g_xa.start_lba ? g_xa.start_lba : lba;
+    g_xa.hist1[0] = g_xa.hist1[1] = 0;
+    g_xa.hist2[0] = g_xa.hist2[1] = 0;
+    zigzag_reset();
+    g_xa.n_reseek++;
+}
+
+/** @brief Push `frames` frames of silence to the CD input.
+ *
+ * @param frames Frames to push. */
+static void PsyX_XA_PushSilence(long long frames)
+{
+    static const int16_t zeros[1024 * 2] = {};
+    while (frames > 0)
+    {
+        const int n = frames > 1024 ? 1024 : (int)frames;
+        const int got = PsyX_SPUAL_CDInputPush(zeros, n, 2);
+        g_xa.n_silence += (unsigned long long)got;
+        if (got < n) { g_xa.n_refused += (unsigned long long)(frames - got); return; }
+        frames -= n;
+    }
+}
+
+/** @brief Push one decoded sector's frames so that the first plays at head position `start_f`: silence before it, or its leading frames dropped when the render has passed them.
+ *
+ * @param pcm Interleaved frames.
+ * @param frames Frame count.
+ * @param channels 1 or 2.
+ * @param start_f The head position, in frames, at which the first frame plays.
+ * @param head_f The head position, in frames, at the render's current output sample. */
+static void PsyX_XA_Place(const int16_t* pcm, int frames, int channels, long long start_f, long long head_f)
+{
+    const long long at = start_f - (head_f + PsyX_SPUAL_CDInputPending());
+    int skip = 0;
+    if (at > kAlignFrames)
+        PsyX_XA_PushSilence(at);
+    else if (at < -kAlignFrames)
+        skip = -at >= frames ? frames : (int)-at;
+    g_xa.n_late += (unsigned long long)skip;
+    const int n = frames - skip;
+    const int got = n > 0 ? PsyX_SPUAL_CDInputPush(pcm + skip * channels, n, channels) : 0;
+    g_xa.n_refused += (unsigned long long)(n - got);
+    g_xa.out_end_f = head_f + PsyX_SPUAL_CDInputPending();
+    g_xa.out_valid = true;
+}
+
+extern "C" void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba)
 {
     if (!g_xa.initialized || !g_xa.active) return;
     if (!PsyX_IsCDImageInit()) return;
-    if (maxSectors <= 0) maxSectors = kPumpBatch;
+
+    if (g_xa.out_valid && g_xa.out_end_f - (head_f + PsyX_SPUAL_CDInputPending()) > kRewindFrames)
+    {
+        /* The render position moved back past the pushed audio: a rewind. */
+        PsyX_SPUAL_CDInputClear();
+        g_xa.out_valid = false;
+        PsyX_XA_Reseek(end_lba - kWarmSectors);
+    }
+    else if (end_lba - g_xa.playhead > kCatchUpSectors)
+        PsyX_XA_Reseek(end_lba - kWarmSectors);
+    if (g_xa.playhead >= end_lba) return;
 
     /* Save the cd image's current cursor; we restore on the way out so
      * concurrent CdRead calls see no disturbance. */
@@ -379,14 +466,11 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
     int16_t pcm[4032 * 2];
     static int16_t zz_out[kSectorFramesMax * 2];
 
-    for (int n = 0; n < maxSectors; ++n) {
-        if (PsyX_SPUAL_CDInputSpace() < kSectorFramesMax) break;  /* input full */
-
+    while (g_xa.playhead < end_lba) {
         if (vfseek(&g_imageFile, g_xa.playhead * kSectorSize, SEEK_SET) != 0)
             break;
         if (vfread(sector, 1, kSectorSize, &g_imageFile) != (size_t)kSectorSize)
             break;
-
         /* AudioSector layout: 12 sync + 3 addr + 1 mode + 2336 data. */
         const uint8_t* user = sector + 16;
         uint8_t sub_file = user[0];
@@ -425,7 +509,11 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
             for (int r = 0; r < reps; ++r)
                 zz_used += zigzag_push(pcm + f * channels, channels, zz_out + zz_used);
         }
-        PsyX_SPUAL_CDInputPush(zz_out, zz_used / channels, channels);
+        /* The sector's audio starts when the head has read it, at the
+         * start of the next sector. */
+        PsyX_XA_Place(zz_out, zz_used / channels, channels,
+                      (long long)g_xa.playhead * frames_per_lba, head_f);
+        g_xa.n_sectors++;
 
         g_xa.sample_rate = half_sr ? 18900 : 37800;
         g_xa.channels    = channels;
@@ -434,4 +522,15 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
     /* Restore cursor. */
     vfseek(&g_imageFile, saved_pos, SEEK_SET);
     PsyX_CDFS_SetReadSource(saved_source);
+}
+
+extern "C" void PsyX_XA_Stats(unsigned long long* sectors, unsigned long long* silence,
+                              unsigned long long* late, unsigned long long* refused,
+                              unsigned long long* reseeks)
+{
+    if (sectors) *sectors = g_xa.n_sectors;
+    if (silence) *silence = g_xa.n_silence;
+    if (late) *late = g_xa.n_late;
+    if (refused) *refused = g_xa.n_refused;
+    if (reseeks) *reseeks = g_xa.n_reseek;
 }

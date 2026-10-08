@@ -95,9 +95,11 @@ extern void PsyX_SPUAL_FeatureStats(unsigned long long* reverb_cycles, unsigned 
                                     unsigned long long* sweep);
 
 /* CD audio input: 44.1 kHz frames the CD decoder hands the SPU (mono or
- * stereo), consumed one per output sample while the input is enabled,
- * scaled by AVOL and by the host gain. Space and push in frames. */
+ * stereo), consumed one per output sample and mixed while the input is
+ * enabled, scaled by AVOL and by the host gain. Space, pending and push in
+ * frames; pending is the frames pushed and not yet consumed. */
 extern int  PsyX_SPUAL_CDInputSpace(void);
+extern int  PsyX_SPUAL_CDInputPending(void);
 extern int  PsyX_SPUAL_CDInputPush(const short* pcm, int frames, int channels);
 extern void PsyX_SPUAL_CDInputClear(void);
 extern void PsyX_SPUAL_CDInputSetGain(float gain);

@@ -1128,8 +1128,9 @@ static void SPUAL_Reverb_Sample(int32_t inl, int32_t inr, int32_t* outl, int32_t
 
 /* The SPU's CD audio input: stereo frames at 44.1 kHz the CD decoder hands
  * over (XA-ADPCM after its zigzag interpolation), consumed one frame per
- * output sample while the input is enabled. Host data, not saved state: a
- * speculating host neither consumes it nor lets the producer fill it. */
+ * output sample and mixed while the input is enabled. Host data, not saved
+ * state: frames a speculation consumes return to the input when it is
+ * discarded (PsyX_SPUAL_Speculate). */
 /* Six stereo 37800 Hz XA sectors (2352 output frames each) beyond the
  * room the XA pump requires before decoding a sector (9424 frames, the
  * largest sector output). */
@@ -1147,6 +1148,12 @@ extern "C" int PsyX_SPUAL_CDInputSpace(void)
 	/* Frames read while speculating still hold their slots: a discarded
 	 * speculation rewinds the read side over them. */
 	return SPUAL_CD_FRAMES - (int)s_cdCount - (int)s_cdSpecRead;
+}
+
+/** @brief Return the frames pushed to the CD input and not yet consumed by the render: the input's lead over the render position. */
+extern "C" int PsyX_SPUAL_CDInputPending(void)
+{
+	return (int)s_cdCount;
 }
 
 extern "C" int PsyX_SPUAL_CDInputPush(const short* pcm, int frames, int channels)
@@ -1539,17 +1546,20 @@ static void SPUAL_RenderSample(int16_t* out)
 			sumR += (s * o->gain[1]) >> 15;
 			o->pos += o->step;
 		}
-		if (s_common.cd_enable)
+		/* The CD decoder delivers at the drive's rate whether or not the
+		 * input is enabled: a frame is consumed every output sample and
+		 * mixed only while SPUCNT bit 0 is set. */
+		if (s_cdCount > 0)
 		{
-			if (s_cdCount > 0)
+			int32_t cl = s_cdRing[s_cdTail * 2 + 0], cr = s_cdRing[s_cdTail * 2 + 1];
+			s_cdTail = (s_cdTail + 1) % SPUAL_CD_FRAMES;
+			s_cdCount--;
+			s_cdConsumed++;
+			if (s_speculating)
+				s_cdSpecRead++;
+			s_cdHadData = 1;
+			if (s_common.cd_enable)
 			{
-				int32_t cl = s_cdRing[s_cdTail * 2 + 0], cr = s_cdRing[s_cdTail * 2 + 1];
-				s_cdTail = (s_cdTail + 1) % SPUAL_CD_FRAMES;
-				s_cdCount--;
-				s_cdConsumed++;
-				if (s_speculating)
-					s_cdSpecRead++;
-				s_cdHadData = 1;
 				cl = (int32_t)(((cl * s_common.cd_vol[0]) >> 15) * s_cdGain);
 				cr = (int32_t)(((cr * s_common.cd_vol[1]) >> 15) * s_cdGain);
 				sumL += cl;
@@ -1560,11 +1570,11 @@ static void SPUAL_RenderSample(int16_t* out)
 					revR += cr;
 				}
 			}
-			else if (s_cdHadData)
-			{
-				s_cdHadData = 0;
-				s_cdStarved++;
-			}
+		}
+		else if (s_cdHadData)
+		{
+			s_cdHadData = 0;
+			s_cdStarved++;
 		}
 	}
 

@@ -4,7 +4,8 @@
 /* XA-ADPCM streaming for Mode 2 Form 2 sectors.
  * Owned by PsyCross's audio backend; driven by libcd hooks
  * that detect Spyro-style "CdlSetmode CdlModeRT|SF, CdlSetfilter,
- * CdlReadS" sequences and forward the start sector + filter here. */
+ * CdlReadS" sequences, forward the start sector + filter here, and pump
+ * the decoder with the drive head's position (PsyX_XA_PumpTo). */
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,10 +20,22 @@ void PsyX_XA_Start(int sector, int file, int chan);
 void PsyX_XA_Stop(void);
 int  PsyX_XA_IsActive(void);
 
-/* Drive the decoder: reads up to maxSectors from the disc image,
- * decodes XA audio sectors, queues PCM into the OpenAL source.
- * Safe to call every frame from CdSync. */
-void PsyX_XA_Pump(int maxSectors);
+/* Drive the decoder with the drive head: read every sector before
+ * `end_lba` (the LBA the head has read up to), decode the matching audio
+ * sectors and push their frames to the SPU's CD input so that a sector's
+ * first frame plays when the head reaches the sector after it. `head_f` is
+ * the head's position at the render's current output sample in units of
+ * 1/frames_per_lba LBA (output frames at the drive's rate: 294 per LBA at
+ * double speed). A head far past the decoder, or a render position moved
+ * back behind the pushed audio, restarts the decode near the head. */
+void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba);
+
+/* Engagement counters: sectors decoded, silence frames placed ahead of a
+ * sector, frames dropped as already passed by the render, frames the CD
+ * input refused (full), decode restarts. Any pointer may be NULL. */
+void PsyX_XA_Stats(unsigned long long* sectors, unsigned long long* silence,
+                   unsigned long long* late, unsigned long long* refused,
+                   unsigned long long* reseeks);
 
 /* Current playhead (absolute LBA, in sectors). 0 if inactive. */
 int  PsyX_XA_GetCurrentSector(void);
