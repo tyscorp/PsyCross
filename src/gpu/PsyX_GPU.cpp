@@ -33,6 +33,28 @@ int overrideTextureHeight = 0;
 int g_GPUDisabledState = 0;
 int g_DrawPrimMode = 0;
 
+/* Ordered dithering of shaded polygons: 1 (the default) keeps the PSX
+ * behaviour, 0 builds every vertex with a zero dither weight. */
+static int g_ditherEnabled = 1;
+
+/** @brief Set whether shaded polygons are drawn with the 4x4 ordered dither.
+ *
+ * Read at primitive build time, so a change applies from the next OT drawn.
+ * @param enable Nonzero dithers as the PSX GPU does; zero never dithers. */
+void PsyX_SetDithering(int enable)
+{
+	g_ditherEnabled = enable != 0;
+}
+
+/** @brief The per-vertex dither weight for a primitive whose draw state requests `requested`.
+ *
+ * @param requested The dither bit the primitive's draw state selects.
+ * @return 1 when dithering is requested and enabled, else 0. */
+static inline unsigned char DitherFlag(int requested)
+{
+	return (requested && g_ditherEnabled) ? 1 : 0;
+}
+
 struct GPUDrawSplit
 {
 	DRAWENV			drawenv;
@@ -1126,7 +1148,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 
 			GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 			MakeVertexTriangle(firstVertex, &poly->x0, &poly->x1, &poly->x2, gteIndex);
-			MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+			MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, DitherFlag(GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd));
 			MakeColourTriangle(firstVertex, shadeTexOn, &poly->r0, &poly->r0, &poly->r0);
 
 			g_vertexIndex += 3;
@@ -1165,7 +1187,7 @@ static int ProcessFlatPoly(P_TAG* polyTag)
 
 		GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 		MakeVertexQuad(firstVertex, &poly->x0, &poly->x1, &poly->x3, &poly->x2, gteIndex);
-		MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+		MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, DitherFlag(GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd));
 		MakeColourQuad(firstVertex, shadeTexOn, &poly->r0, &poly->r0, &poly->r0, &poly->r0);
 
 		TriangulateQuad();
@@ -1203,7 +1225,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 
 		GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 		MakeVertexTriangle(firstVertex, &poly->x0, &poly->x1, &poly->x2, gteIndex);
-		MakeTexcoordTriangleZero(firstVertex, 1);
+		MakeTexcoordTriangleZero(firstVertex, DitherFlag(1));
 		MakeColourTriangle(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r2);
 
 		g_vertexIndex += 3;
@@ -1222,7 +1244,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 
 		GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 		MakeVertexTriangle(firstVertex, &poly->x0, &poly->x1, &poly->x2, gteIndex);
-		MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+		MakeTexcoordTriangle(firstVertex, &poly->u0, &poly->u1, &poly->u2, poly->tpage, poly->clut, DitherFlag(GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd));
 		MakeColourTriangle(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r2);
 
 		g_vertexIndex += 3;
@@ -1240,7 +1262,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 
 		GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 		MakeVertexQuad(firstVertex, &poly->x0, &poly->x1, &poly->x3, &poly->x2, gteIndex);
-		MakeTexcoordQuadZero(firstVertex, 1);
+		MakeTexcoordQuadZero(firstVertex, DitherFlag(1));
 		MakeColourQuad(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r3, &poly->r2);
 
 		TriangulateQuad();
@@ -1261,7 +1283,7 @@ static int ProcessGouraudPoly(P_TAG* polyTag)
 
 		GrVertex* firstVertex = &g_vertexBuffer[g_vertexIndex];
 		MakeVertexQuad(firstVertex, &poly->x0, &poly->x1, &poly->x3, &poly->x2, gteIndex);
-		MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd);
+		MakeTexcoordQuad(firstVertex, &poly->u0, &poly->u1, &poly->u3, &poly->u2, poly->tpage, poly->clut, DitherFlag(GET_TPAGE_DITHER(activeDrawEnv.tpage) || activeDrawEnv.dtd));
 		MakeColourQuad(firstVertex, shadeTexOn, &poly->r0, &poly->r1, &poly->r3, &poly->r2);
 
 		TriangulateQuad();

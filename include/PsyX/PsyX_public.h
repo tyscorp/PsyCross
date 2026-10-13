@@ -309,6 +309,11 @@ extern void PsyX_EnableSwapInterval(int enable);
 /* Changes swap interval interval interval */
 extern void PsyX_SetSwapInterval(int interval);
 
+/* Enables (default) or disables the 4x4 ordered dither the fragment shader
+ * adds to gouraud and textured polygons whose draw state requests it. Takes
+ * effect from the next primitive built. */
+extern void PsyX_SetDithering(int enable);
+
 /* --- VRAM state-export (used by openpete save states) ---------------------- *
  * The 1 MiB CPU-side mirror at `vram[VRAM_WIDTH * VRAM_HEIGHT]` is the
  * source of truth for textures + framebuffer; the GPU texture is uploaded
