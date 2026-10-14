@@ -901,7 +901,13 @@ void PsyX_EndScene()
 
 	GR_EndScene();
 	
-	GR_StoreFrameBuffer(activeDispEnv.disp.x, activeDispEnv.disp.y, activeDispEnv.disp.w, activeDispEnv.disp.h);
+	{
+		/* The presented target holds its display area's image: write it back
+		 * to that area of the VRAM mirror. */
+		int ox, oy;
+		GR_GetDispTargetOrigin(&ox, &oy);
+		GR_StoreFrameBuffer(ox, oy, activeDispEnv.disp.w, activeDispEnv.disp.h);
+	}
 
 	/* Crop the PSX overscan bands (DRAWENV.clip shorter than DISPENV.disp)
 	 * onto the window's default framebuffer before the overlay draws on top. */

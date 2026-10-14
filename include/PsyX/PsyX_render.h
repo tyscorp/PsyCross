@@ -199,6 +199,16 @@ extern void			GR_CopyVRAM(unsigned short* src, int x, int y, int w, int h, int d
 extern void			GR_ReadVRAM(unsigned short* dst, int x, int y, int dst_w, int dst_h);
 
 extern void			GR_StoreFrameBuffer(int x, int y, int w, int h);
+
+// Display-buffer render targets: one colour image per PSX display area
+// (see PsyX_render.cpp). The present FBO aliases the target last bound.
+extern void			GR_NoteDisplayArea(int x, int y, int w, int h);
+extern void			GR_DispOriginForClip(const RECT16* clip, int* ox, int* oy);
+extern void			GR_SelectDispTarget(int ox, int oy, const RECT16* clip);
+extern void			GR_GetDispTargetOrigin(int* ox, int* oy);
+extern void			GR_ClearDispTargets(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b);
+extern void			GR_MoveDispTargets(int x, int y, int w, int h, int dx, int dy);
+extern void			GR_LoadDispTargets(int x, int y, int w, int h);
 extern void			GR_PresentCroppedToWindow();
 
 // Native-resolution screenshot: read the rendered scene straight from the

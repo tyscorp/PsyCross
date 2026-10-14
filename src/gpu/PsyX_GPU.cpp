@@ -59,6 +59,8 @@ struct GPUDrawSplit
 {
 	DRAWENV			drawenv;
 	DISPENV			dispenv;
+	int				targetX;	// display-area origin the split draws into
+	int				targetY;
 
 	BlendMode		blendMode;
 	bool			stpPasses;
@@ -110,10 +112,12 @@ void DrawEnvOffset(float& ofsX, float& ofsY)
 	if (activeDrawEnv.dfe)
 	{
 		// also make offset in draw dimensions range to prevent flicker
-		const int x = activeDispEnv.disp.x;
-		const int y = activeDispEnv.disp.y;
-		ofsX = activeDrawEnv.ofs[0] - activeDispEnv.disp.x;
-		ofsY = activeDrawEnv.ofs[1] - activeDispEnv.disp.y;
+		// relative to the display area the draw lands in, so each display
+		// buffer's target holds its own area at the same place
+		int x, y;
+		GR_DispOriginForClip(&activeDrawEnv.clip, &x, &y);
+		ofsX = activeDrawEnv.ofs[0] - x;
+		ofsY = activeDrawEnv.ofs[1] - y;
 	}
 	else
 	{
@@ -694,8 +698,13 @@ static void AddSplit(bool semiTrans, bool textured)
 	// one primitive complete before the next primitive draws over them.
 	const bool stpPasses = blendMode == BM_SUBTRACT && textured && texFormat != TF_32_BIT_RGBA;
 
+	int targetX, targetY;
+	GR_DispOriginForClip(&activeDrawEnv.clip, &targetX, &targetY);
+
 	// FIXME: compare drawing environment too?
 	if (!stpPasses &&
+		curSplit.targetX == targetX &&
+		curSplit.targetY == targetY &&
 		curSplit.blendMode == blendMode &&
 		curSplit.texFormat == texFormat &&
 		curSplit.textureId == textureId &&
@@ -726,6 +735,8 @@ static void AddSplit(bool semiTrans, bool textured)
 	split.drawPrimMode = g_DrawPrimMode;
 	split.drawenv = activeDrawEnv;
 	split.dispenv = activeDispEnv;
+	split.targetX = targetX;
+	split.targetY = targetY;
 	split.debugText = currentSplitDebugText;
 
 	split.drawenv.tw.w = overrideTextureWidth;
@@ -748,6 +759,8 @@ void DrawSplit(const GPUDrawSplit& split)
 		GR_SetOverrideTextureSize(split.drawenv.tw.w, split.drawenv.tw.h);
 
 	const bool drawOnScreen = split.drawenv.dfe;
+	if (drawOnScreen)
+		GR_SelectDispTarget(split.targetX, split.targetY, &split.drawenv.clip);
 	GR_SetupClipMode(&split.drawenv.clip, drawOnScreen);
 	GR_SetOffscreenState(&split.drawenv.clip, !drawOnScreen);
 

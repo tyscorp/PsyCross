@@ -481,27 +481,95 @@ void GR_UpdateSwapIntervalState(int swapInterval)
 }
 
 #if USE_OPENGL
+/* Display-buffer render targets.
+ *
+ * The PSX GPU draws into VRAM, and a double-buffered game keeps two (or more)
+ * display areas there; the area DISPENV.disp names is scanned out. Each
+ * display area therefore gets its own colour image: a present-sized FBO
+ * (colour texture plus depth/stencil) keyed by the area's VRAM origin. A
+ * draw lands in the target whose display area contains its DRAWENV.clip, so
+ * a game that redraws neither buffer (DRAWENV.isbg = 0) keeps each buffer's
+ * own retained image, as VRAM does. g_glPresentFramebuffer,
+ * g_presentColorTexture and g_glPresentDepthStencilRBO alias the target last
+ * bound: the latest draw's, or the one the latest PutDispEnv named when no
+ * draw followed it, which is the buffer the display shows. Every reader of
+ * the present FBO (window present, scene crop, readback, StoreFrameBuffer)
+ * reads that alias, so presenting a buffer costs no copy. All targets share
+ * one size; a size change destroys them and they are rebuilt from the CPU
+ * VRAM mirror on next use. */
+#define PSYX_MAX_DISP_TARGETS	4
+#define PSYX_MAX_DISP_AREAS		4
+
+struct GrDispTarget
+{
+	GLuint		fbo;
+	GLuint		depthStencilRBO;
+	TextureID	color;
+	int			x, y;			// VRAM origin of the display area
+	RECT16		clip;			// DRAWENV.clip of the latest draw into it
+	int			clipValid;
+	unsigned	lastUse;		// LRU stamp
+	unsigned	sceneSerial;	// scene whose depth/stencil it holds
+};
+
+static GrDispTarget	g_dispTargets[PSYX_MAX_DISP_TARGETS];
+static int			g_dispTargetCount = 0;
+static int			g_dispTargetBound = -1;
+static unsigned		g_dispTargetUseClock = 0;
+static unsigned		g_dispSceneSerial = 0;
+
+static RECT16		g_dispAreas[PSYX_MAX_DISP_AREAS];	// MRU first
+static int			g_dispAreaCount = 0;
+
+extern unsigned short vram[VRAM_WIDTH * VRAM_HEIGHT];
+
+static GLuint		g_glUploadFramebuffer = 0;
+static TextureID	g_uploadTexture = -1;
+static int			g_uploadTextureW = 0;
+static int			g_uploadTextureH = 0;
+
+/** @brief Delete one display-buffer target's GL objects.
+ *
+ * @param t The target. */
+static void GR_DestroyDispTarget(GrDispTarget* t)
+{
+	if (t->fbo)
+		glDeleteFramebuffers(1, &t->fbo);
+	if (t->depthStencilRBO)
+		glDeleteRenderbuffers(1, &t->depthStencilRBO);
+	if (t->color != (TextureID)-1)
+		GR_DestroyTexture(t->color);
+	t->fbo = 0;
+	t->depthStencilRBO = 0;
+	t->color = -1;
+}
+
+/** @brief Delete every display-buffer target and clear the present-FBO alias. */
 static void GR_DestroyPresentFB()
 {
-	if (g_glPresentFramebuffer)
-	{
-		glDeleteFramebuffers(1, &g_glPresentFramebuffer);
-		g_glPresentFramebuffer = 0;
-	}
-	if (g_glPresentDepthStencilRBO)
-	{
-		glDeleteRenderbuffers(1, &g_glPresentDepthStencilRBO);
-		g_glPresentDepthStencilRBO = 0;
-	}
-	if (g_presentColorTexture != (TextureID)-1)
-	{
-		GR_DestroyTexture(g_presentColorTexture);
-		g_presentColorTexture = -1;
-	}
+	for (int i = 0; i < g_dispTargetCount; i++)
+		GR_DestroyDispTarget(&g_dispTargets[i]);
+	g_dispTargetCount = 0;
+	g_dispTargetBound = -1;
+	if (g_glUploadFramebuffer)
+		glDeleteFramebuffers(1, &g_glUploadFramebuffer);
+	if (g_uploadTexture != (TextureID)-1)
+		GR_DestroyTexture(g_uploadTexture);
+	g_glUploadFramebuffer = 0;
+	g_uploadTexture = -1;
+	g_uploadTextureW = 0;
+	g_uploadTextureH = 0;
+	g_glPresentFramebuffer = 0;
+	g_glPresentDepthStencilRBO = 0;
+	g_presentColorTexture = -1;
 	g_presentFbWidth = 0;
 	g_presentFbHeight = 0;
 }
 
+/** @brief Set the display-buffer target size, destroying the targets when it changes.
+ *
+ * @param w Target width in pixels.
+ * @param h Target height in pixels. */
 static void GR_EnsurePresentFB(int w, int h)
 {
 	if (w <= 0 || h <= 0)
@@ -537,11 +605,217 @@ static void GR_EnsurePresentFB(int w, int h)
 		}
 	}
 
-	if (g_glPresentFramebuffer && g_presentFbWidth == w && g_presentFbHeight == h)
+	if (g_presentFbWidth == w && g_presentFbHeight == h)
 		return;
 
 	GR_DestroyPresentFB();
+	g_presentFbWidth = w;
+	g_presentFbHeight = h;
+}
 
+/** @brief Map a VRAM rect onto a target's pixels at the scissor's scale.
+ *
+ * x maps through DISPENV.disp.w and y through disp.h, as GR_SetupClipMode
+ * maps the clip rect, with GL's bottom-left origin. The result is clamped to
+ * the target.
+ * @param ox Target origin x in VRAM.
+ * @param oy Target origin y in VRAM.
+ * @param x VRAM rect x.
+ * @param y VRAM rect y.
+ * @param w VRAM rect width.
+ * @param h VRAM rect height.
+ * @param gx0 Receives the left pixel column.
+ * @param gy0 Receives the bottom pixel row.
+ * @param gx1 Receives the right pixel column (exclusive).
+ * @param gy1 Receives the top pixel row (exclusive).
+ * @return 1 when the mapped rect is non-empty, else 0. */
+static int GR_DispRectToTarget(int ox, int oy, int x, int y, int w, int h,
+	int* gx0, int* gy0, int* gx1, int* gy1)
+{
+	const int dw = activeDispEnv.disp.w > 0 ? activeDispEnv.disp.w : 1;
+	const int dh = activeDispEnv.disp.h > 0 ? activeDispEnv.disp.h : 1;
+	const float sx = (float)g_presentFbWidth / (float)dw;
+	const float sy = (float)g_presentFbHeight / (float)dh;
+
+	int x0 = (int)((float)(x - ox) * sx + 0.5f);
+	int x1 = (int)((float)(x + w - ox) * sx + 0.5f);
+	int top = g_presentFbHeight - (int)((float)(y - oy) * sy + 0.5f);
+	int bot = g_presentFbHeight - (int)((float)(y + h - oy) * sy + 0.5f);
+
+	if (x0 < 0) x0 = 0;
+	if (x1 > g_presentFbWidth) x1 = g_presentFbWidth;
+	if (bot < 0) bot = 0;
+	if (top > g_presentFbHeight) top = g_presentFbHeight;
+
+	*gx0 = x0; *gx1 = x1; *gy0 = bot; *gy1 = top;
+	return x1 > x0 && top > bot;
+}
+
+/** @brief Intersect a VRAM rect with a target's display area.
+ *
+ * @param t The target.
+ * @param x Rect x; receives the intersection's x.
+ * @param y Rect y; receives the intersection's y.
+ * @param w Rect width; receives the intersection's width.
+ * @param h Rect height; receives the intersection's height.
+ * @return 1 when the intersection is non-empty, else 0. */
+static int GR_DispTargetIntersect(const GrDispTarget* t, int* x, int* y, int* w, int* h)
+{
+	const int x0 = *x > t->x ? *x : t->x;
+	const int y0 = *y > t->y ? *y : t->y;
+	const int ax1 = t->x + activeDispEnv.disp.w, ay1 = t->y + activeDispEnv.disp.h;
+	const int x1 = (*x + *w) < ax1 ? (*x + *w) : ax1;
+	const int y1 = (*y + *h) < ay1 ? (*y + *h) : ay1;
+	if (x1 <= x0 || y1 <= y0)
+		return 0;
+	*x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0;
+	return 1;
+}
+
+/** @brief Bind a display-buffer target and make it the present-FBO alias.
+ *
+ * The draw framebuffer binding is left alone while an offscreen (dfe = 0)
+ * split is bound; GR_SetOffscreenState rebinds the alias when it ends.
+ * @param i Index into g_dispTargets. */
+static void GR_BindDispTarget(int i)
+{
+	GrDispTarget* t = &g_dispTargets[i];
+	g_dispTargetBound = i;
+	t->lastUse = ++g_dispTargetUseClock;
+	g_glPresentFramebuffer = t->fbo;
+	g_presentColorTexture = t->color;
+	g_glPresentDepthStencilRBO = t->depthStencilRBO;
+	if (!g_PreviousOffscreenState)
+		glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+}
+
+/** @brief Copy a VRAM-mirror rect into every target whose display area it meets.
+ *
+ * Converts ABGR1555 to RGBA8 (each 5-bit channel v widened to v<<3 | v>>2,
+ * which GR_CopyRGBAFramebufferToVRAM narrows back to v), uploads it to a
+ * scratch texture and blits it, unscaled in VRAM units, onto each target.
+ * @param x VRAM rect x.
+ * @param y VRAM rect y.
+ * @param w VRAM rect width.
+ * @param h VRAM rect height.
+ * @param only Index of the one target to update, or -1 for all. */
+static void GR_UploadVRAMToDispTargets(int x, int y, int w, int h, int only)
+{
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > VRAM_WIDTH) w = VRAM_WIDTH - x;
+	if (y + h > VRAM_HEIGHT) h = VRAM_HEIGHT - y;
+	if (w <= 0 || h <= 0 || g_presentFbWidth <= 0)
+		return;
+
+	int any = 0;
+	for (int i = 0; i < g_dispTargetCount; i++)
+	{
+		int ix = x, iy = y, iw = w, ih = h;
+		if ((only < 0 || only == i) && GR_DispTargetIntersect(&g_dispTargets[i], &ix, &iy, &iw, &ih))
+			any = 1;
+	}
+	if (!any)
+		return;
+
+	if (!g_glUploadFramebuffer)
+		glGenFramebuffers(1, &g_glUploadFramebuffer);
+	if (g_uploadTexture == (TextureID)-1 || g_uploadTextureW < w || g_uploadTextureH < h)
+	{
+		if (g_uploadTexture != (TextureID)-1)
+			GR_DestroyTexture(g_uploadTexture);
+		GLuint tex = 0;
+		glGenTextures(1, &tex);
+		g_uploadTexture = (TextureID)tex;
+		g_uploadTextureW = w > g_uploadTextureW ? w : g_uploadTextureW;
+		g_uploadTextureH = h > g_uploadTextureH ? h : g_uploadTextureH;
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, PSYX_RT_COLOR_INTERNALFORMAT, g_uploadTextureW, g_uploadTextureH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glBindFramebuffer(GL_FRAMEBUFFER, g_glUploadFramebuffer);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	}
+
+	u_int* rgba = (u_int*)malloc((size_t)w * h * sizeof(u_int));
+	for (int r = 0; r < h; r++)
+	{
+		const u_short* src = vram + (size_t)(y + r) * VRAM_WIDTH + x;
+		u_int* dst = rgba + (size_t)r * w;
+		for (int c = 0; c < w; c++)
+		{
+			const u_short p = src[c];
+			const u_int r5 = p & 0x1F, g5 = (p >> 5) & 0x1F, b5 = (p >> 10) & 0x1F;
+			dst[c] = ((r5 << 3) | (r5 >> 2)) | (((g5 << 3) | (g5 >> 2)) << 8) |
+				(((b5 << 3) | (b5 >> 2)) << 16) | 0xFF000000u;
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, g_uploadTexture);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	glBindTexture(GL_TEXTURE_2D, g_lastBoundTexture);
+	free(rgba);
+
+	GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+	if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, g_glUploadFramebuffer);
+	for (int i = 0; i < g_dispTargetCount; i++)
+	{
+		GrDispTarget* t = &g_dispTargets[i];
+		int ix = x, iy = y, iw = w, ih = h;
+		int gx0, gy0, gx1, gy1;
+		if ((only >= 0 && only != i) || !GR_DispTargetIntersect(t, &ix, &iy, &iw, &ih))
+			continue;
+		if (!GR_DispRectToTarget(t->x, t->y, ix, iy, iw, ih, &gx0, &gy0, &gx1, &gy1))
+			continue;
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+		/* Texture row 0 is the rect's top VRAM row: blit it to the top edge. */
+		glBlitFramebuffer(ix - x, iy - y, ix - x + iw, iy - y + ih,
+			gx0, gy1, gx1, gy0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+	if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+	glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : g_glPresentFramebuffer);
+}
+
+/** @brief The target for the display area at a VRAM origin, created when absent.
+ *
+ * A new target is initialised from the VRAM mirror over its area; with
+ * PSYX_MAX_DISP_TARGETS live, the least recently used one is replaced.
+ * @param ox Display-area origin x.
+ * @param oy Display-area origin y.
+ * @return The target's index, or -1 when no target size is set. */
+static int GR_DispTargetFor(int ox, int oy)
+{
+	for (int i = 0; i < g_dispTargetCount; i++)
+		if (g_dispTargets[i].x == ox && g_dispTargets[i].y == oy)
+			return i;
+
+	if (g_presentFbWidth <= 0 || g_presentFbHeight <= 0)
+		return -1;
+
+	int i = g_dispTargetCount;
+	if (i == PSYX_MAX_DISP_TARGETS)
+	{
+		i = 0;
+		for (int k = 1; k < g_dispTargetCount; k++)
+			if (g_dispTargets[k].lastUse < g_dispTargets[i].lastUse)
+				i = k;
+		if (i == g_dispTargetBound)
+			g_dispTargetBound = -1;
+		GR_DestroyDispTarget(&g_dispTargets[i]);
+	}
+	else
+		g_dispTargetCount++;
+
+	GrDispTarget* t = &g_dispTargets[i];
+	memset(t, 0, sizeof(*t));
+	t->color = -1;
+	t->x = ox;
+	t->y = oy;
+	t->sceneSerial = g_dispSceneSerial - 1;
+
+	const int w = g_presentFbWidth, h = g_presentFbHeight;
 	GLuint colorTex = 0;
 	glGenTextures(1, &colorTex);
 	glBindTexture(GL_TEXTURE_2D, colorTex);
@@ -550,24 +824,267 @@ static void GR_EnsurePresentFB(int w, int h)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexImage2D(GL_TEXTURE_2D, 0, PSYX_RT_COLOR_INTERNALFORMAT, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	glBindTexture(GL_TEXTURE_2D, 0);
-	g_presentColorTexture = (TextureID)colorTex;
+	glBindTexture(GL_TEXTURE_2D, g_lastBoundTexture);
+	t->color = (TextureID)colorTex;
 
-	glGenRenderbuffers(1, &g_glPresentDepthStencilRBO);
-	glBindRenderbuffer(GL_RENDERBUFFER, g_glPresentDepthStencilRBO);
+	glGenRenderbuffers(1, &t->depthStencilRBO);
+	glBindRenderbuffer(GL_RENDERBUFFER, t->depthStencilRBO);
 	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
 	glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
-	glGenFramebuffers(1, &g_glPresentFramebuffer);
-	glBindFramebuffer(GL_FRAMEBUFFER, g_glPresentFramebuffer);
+	glGenFramebuffers(1, &t->fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
-	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_glPresentDepthStencilRBO);
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->depthStencilRBO);
+	{
+		GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+		if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : g_glPresentFramebuffer);
 
-	g_presentFbWidth = w;
-	g_presentFbHeight = h;
+	GR_UploadVRAMToDispTargets(ox, oy, activeDispEnv.disp.w, activeDispEnv.disp.h, i);
+	return i;
 }
 #endif
+
+/** @brief Record a display area named by PutDispEnv and show its target when one exists.
+ *
+ * The area joins the most-recently-used list GR_DispOriginForClip searches.
+ * Its existing target becomes the present-FBO alias, so a VBL whose game
+ * loop swaps the display without drawing presents the newly displayed
+ * buffer; the next draw rebinds its own target.
+ * @param x DISPENV.disp.x.
+ * @param y DISPENV.disp.y.
+ * @param w DISPENV.disp.w.
+ * @param h DISPENV.disp.h. */
+void GR_NoteDisplayArea(int x, int y, int w, int h)
+{
+#if USE_OPENGL
+	int k = 0;
+	while (k < g_dispAreaCount && !(g_dispAreas[k].x == x && g_dispAreas[k].y == y &&
+		g_dispAreas[k].w == w && g_dispAreas[k].h == h))
+		k++;
+	if (k == g_dispAreaCount && g_dispAreaCount < PSYX_MAX_DISP_AREAS)
+		g_dispAreaCount++;
+	if (k == PSYX_MAX_DISP_AREAS)
+		k = PSYX_MAX_DISP_AREAS - 1;
+	for (; k > 0; k--)
+		g_dispAreas[k] = g_dispAreas[k - 1];
+	g_dispAreas[0].x = x; g_dispAreas[0].y = y; g_dispAreas[0].w = w; g_dispAreas[0].h = h;
+
+	if (g_psyx_null_gpu)
+		return;
+	for (int i = 0; i < g_dispTargetCount; i++)
+		if (g_dispTargets[i].x == x && g_dispTargets[i].y == y)
+		{
+			if (i != g_dispTargetBound)
+				GR_BindDispTarget(i);
+			break;
+		}
+#else
+	(void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
+/** @brief The VRAM origin of the display area a draw clip rect lies in.
+ *
+ * Searches the display areas PutDispEnv named, most recent first, for one
+ * containing the whole rect. With none, the origin is activeDispEnv.disp's.
+ * @param clip DRAWENV.clip of the draw.
+ * @param ox Receives the origin x.
+ * @param oy Receives the origin y. */
+void GR_DispOriginForClip(const RECT16* clip, int* ox, int* oy)
+{
+#if USE_OPENGL
+	for (int k = 0; k < g_dispAreaCount; k++)
+	{
+		const RECT16* a = &g_dispAreas[k];
+		if (clip->x >= a->x && clip->y >= a->y &&
+			clip->x + clip->w <= a->x + a->w && clip->y + clip->h <= a->y + a->h)
+		{
+			*ox = a->x;
+			*oy = a->y;
+			return;
+		}
+	}
+#endif
+	*ox = activeDispEnv.disp.x;
+	*oy = activeDispEnv.disp.y;
+}
+
+/** @brief Bind the target of the display area at a VRAM origin for drawing.
+ *
+ * The first bind of a target in a scene clears its depth and stencil, which
+ * GR_BeginScene does for the scene's first target.
+ * @param ox Display-area origin x.
+ * @param oy Display-area origin y.
+ * @param clip DRAWENV.clip of the draw, recorded for the scene crop. */
+void GR_SelectDispTarget(int ox, int oy, const RECT16* clip)
+{
+#if USE_OPENGL
+	if (g_psyx_null_gpu)
+		return;
+	const int i = GR_DispTargetFor(ox, oy);
+	if (i < 0)
+		return;
+	if (i != g_dispTargetBound)
+		GR_BindDispTarget(i);
+	GrDispTarget* t = &g_dispTargets[i];
+	t->clip = *clip;
+	t->clipValid = 1;
+	if (t->sceneSerial != g_dispSceneSerial)
+	{
+		t->sceneSerial = g_dispSceneSerial;
+		if (!g_PreviousOffscreenState)
+		{
+			GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+			if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+			glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+			if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+		}
+	}
+#else
+	(void)ox; (void)oy; (void)clip;
+#endif
+}
+
+/** @brief The VRAM origin of the bound display-buffer target.
+ *
+ * @param ox Receives the origin x (activeDispEnv.disp.x with no target).
+ * @param oy Receives the origin y (activeDispEnv.disp.y with no target). */
+void GR_GetDispTargetOrigin(int* ox, int* oy)
+{
+#if USE_OPENGL
+	if (g_dispTargetBound >= 0)
+	{
+		*ox = g_dispTargets[g_dispTargetBound].x;
+		*oy = g_dispTargets[g_dispTargetBound].y;
+		return;
+	}
+#endif
+	*ox = activeDispEnv.disp.x;
+	*oy = activeDispEnv.disp.y;
+}
+
+/** @brief Fill a VRAM rect with a colour in every target whose display area it meets.
+ *
+ * Clears colour and depth inside the mapped intersection only.
+ * @param x VRAM rect x.
+ * @param y VRAM rect y.
+ * @param w VRAM rect width.
+ * @param h VRAM rect height.
+ * @param r Red, 0..255.
+ * @param g Green, 0..255.
+ * @param b Blue, 0..255. */
+void GR_ClearDispTargets(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b)
+{
+	if (g_psyx_null_gpu)
+		return;
+	framebuffer_need_update = 1;
+#if USE_OPENGL
+	GLint prev_box[4];
+	glGetIntegerv(GL_SCISSOR_BOX, prev_box);
+	GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+	glEnable(GL_SCISSOR_TEST);
+	glClearColor(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
+	for (int i = 0; i < g_dispTargetCount; i++)
+	{
+		GrDispTarget* t = &g_dispTargets[i];
+		int ix = x, iy = y, iw = w, ih = h;
+		int gx0, gy0, gx1, gy1;
+		if (!GR_DispTargetIntersect(t, &ix, &iy, &iw, &ih) ||
+			!GR_DispRectToTarget(t->x, t->y, ix, iy, iw, ih, &gx0, &gy0, &gx1, &gy1))
+			continue;
+		glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+		glScissor(gx0, gy0, gx1 - gx0, gy1 - gy0);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	}
+	glScissor(prev_box[0], prev_box[1], prev_box[2], prev_box[3]);
+	if (!prev_scissor) glDisable(GL_SCISSOR_TEST);
+	glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : g_glPresentFramebuffer);
+#else
+	(void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b;
+#endif
+}
+
+/** @brief Apply a VRAM-to-VRAM move to the display-buffer targets.
+ *
+ * Call after the VRAM mirror holds the moved rect. A destination target
+ * whose area holds the whole destination rect, with the source rect inside
+ * another target's area, takes a GL blit between the two targets, keeping
+ * full colour precision; every other destination is refreshed from the
+ * mirror.
+ * @param x Source rect x.
+ * @param y Source rect y.
+ * @param w Rect width.
+ * @param h Rect height.
+ * @param dx Destination x.
+ * @param dy Destination y. */
+void GR_MoveDispTargets(int x, int y, int w, int h, int dx, int dy)
+{
+	if (g_psyx_null_gpu)
+		return;
+#if USE_OPENGL
+	int src = -1;
+	for (int i = 0; i < g_dispTargetCount; i++)
+	{
+		const GrDispTarget* t = &g_dispTargets[i];
+		if (x >= t->x && y >= t->y && x + w <= t->x + activeDispEnv.disp.w && y + h <= t->y + activeDispEnv.disp.h)
+		{
+			src = i;
+			break;
+		}
+	}
+	for (int i = 0; i < g_dispTargetCount; i++)
+	{
+		const GrDispTarget* t = &g_dispTargets[i];
+		int ix = dx, iy = dy, iw = w, ih = h;
+		if (!GR_DispTargetIntersect(t, &ix, &iy, &iw, &ih))
+			continue;
+		int sx0, sy0, sx1, sy1, gx0, gy0, gx1, gy1;
+		const GrDispTarget* s = src >= 0 ? &g_dispTargets[src] : NULL;
+		if (s && src != i && iw == w && ih == h &&
+			GR_DispRectToTarget(s->x, s->y, x, y, w, h, &sx0, &sy0, &sx1, &sy1) &&
+			GR_DispRectToTarget(t->x, t->y, dx, dy, w, h, &gx0, &gy0, &gx1, &gy1))
+		{
+			GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+			if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+			glBlitFramebuffer(sx0, sy0, sx1, sy1, gx0, gy0, gx1, gy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+			if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+			glBindFramebuffer(GL_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : g_glPresentFramebuffer);
+		}
+		else
+			GR_UploadVRAMToDispTargets(ix, iy, iw, ih, i);
+	}
+#else
+	(void)x; (void)y; (void)w; (void)h; (void)dx; (void)dy;
+#endif
+}
+
+/** @brief Refresh every display-buffer target a VRAM rect meets from the mirror.
+ *
+ * Call after LoadImage has written the rect to the VRAM mirror.
+ * @param x VRAM rect x.
+ * @param y VRAM rect y.
+ * @param w VRAM rect width.
+ * @param h VRAM rect height. */
+void GR_LoadDispTargets(int x, int y, int w, int h)
+{
+	if (g_psyx_null_gpu)
+		return;
+#if USE_OPENGL
+	GR_UploadVRAMToDispTargets(x, y, w, h, -1);
+#else
+	(void)x; (void)y; (void)w; (void)h;
+#endif
+}
 
 /* Compute the FBO height needed so the visible scissor region (clip.h disp
  * rows) maps 1:1 onto the window height. For Spyro: 240 disp / 224 clip →
@@ -614,9 +1131,16 @@ static int GR_GetPresentSceneCrop(int* out_x, int* out_y, int* out_w, int* out_h
 	if (!g_glPresentFramebuffer)
 		return 0;
 
+	/* The crop follows the presented target's own latest clip, relative to
+	 * that target's display-area origin. */
 	int disp_h = activeDispEnv.disp.h;
 	int clip_h = activeDrawEnv.clip.h;
 	int dy     = activeDrawEnv.clip.y - activeDispEnv.disp.y;
+	if (g_dispTargetBound >= 0 && g_dispTargets[g_dispTargetBound].clipValid)
+	{
+		clip_h = g_dispTargets[g_dispTargetBound].clip.h;
+		dy     = g_dispTargets[g_dispTargetBound].clip.y - g_dispTargets[g_dispTargetBound].y;
+	}
 	if (disp_h <= 0)  disp_h = g_presentFbHeight;
 	if (clip_h <= 0 || clip_h > disp_h) clip_h = disp_h;
 	if (dy < 0) dy = 0;
@@ -870,6 +1394,12 @@ void GR_BeginScene()
 			fb_w = GR_PresentFBWidthForHeight(fb_h);
 		}
 		GR_EnsurePresentFB(fb_w, fb_h);
+	}
+	{
+		int ox, oy;
+		g_dispSceneSerial++;
+		GR_DispOriginForClip(&activeDrawEnv.clip, &ox, &oy);
+		GR_SelectDispTarget(ox, oy, &activeDrawEnv.clip);
 	}
 	if (g_glPresentFramebuffer)
 		glBindFramebuffer(GL_FRAMEBUFFER, g_glPresentFramebuffer);
@@ -1678,9 +2208,12 @@ void GR_Perspective3D(const float fov, const float width, const float height, co
 void GR_SetupClipMode(const RECT16* rect, int enable)
 {
 	// [A] isinterlaced dirty hack for widescreen
+	int originX, originY;
+	GR_GetDispTargetOrigin(&originX, &originY);
+
 	const bool scissorOn = enable && (activeDispEnv.isinter ||
-		(	rect->x - activeDispEnv.disp.x > 0 ||
-			rect->y - activeDispEnv.disp.y > 0 ||
+		(	rect->x - originX > 0 ||
+			rect->y - originY > 0 ||
 			rect->w < activeDispEnv.disp.w - 1 ||
 			rect->h < activeDispEnv.disp.h - 1));
 
@@ -1701,8 +2234,8 @@ void GR_SetupClipMode(const RECT16* rect, int enable)
 	const float psxScreenHInv = 1.0f / (float)activeDispEnv.disp.h;
 
 	// first map to 0..1
-	float clipRectX = (float)(rect->x - activeDispEnv.disp.x) * psxScreenWInv;
-	float clipRectY = (float)(rect->y - activeDispEnv.disp.y) * psxScreenHInv;
+	float clipRectX = (float)(rect->x - originX) * psxScreenWInv;
+	float clipRectY = (float)(rect->y - originY) * psxScreenHInv;
 	float clipRectW = (float)(rect->w) * psxScreenWInv;
 	float clipRectH = (float)(rect->h) * psxScreenHInv;
 
