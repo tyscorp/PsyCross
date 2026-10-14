@@ -2231,7 +2231,22 @@ void GR_StoreFrameBuffer(int x, int y, int w, int h)
 
 		int src_w = g_glPresentFramebuffer ? g_presentFbWidth  : g_windowWidth;
 		int src_h = g_glPresentFramebuffer ? g_presentFbHeight : g_windowHeight;
-		glBlitFramebuffer(0, 0, src_w, src_h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+		/* glBlitFramebuffer respects GL_SCISSOR_TEST, and the scene leaves
+		 * scissor enabled with rect sized for the present FBO. Applied to the
+		 * vertically flipped dst rect it drops the top rows of the display
+		 * area, which then reach VRAM as zeros. Disable scissor for the blit
+		 * and restore the prior state.
+		 *
+		 * g_fbTexture is w x h and holds the display area alone:
+		 * GR_ReadFramebufferDataToVRAM places it at (x, y) in VRAM, so the
+		 * dst rect starts at the texture origin. A dst at (x, y) falls
+		 * outside the texture for any display area not at the VRAM origin
+		 * and leaves the previous contents in place. */
+		GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+		if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+		glBlitFramebuffer(0, 0, src_w, src_h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (prev_scissor) glEnable(GL_SCISSOR_TEST);
 
 		/* The scene stays in g_fbTexture as RGBA8. It is not blitted into the
 		 * VRAM texture: that texture holds each VRAM halfword as a pair of
