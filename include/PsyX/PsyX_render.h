@@ -173,7 +173,9 @@ typedef enum
 	TF_8_BIT,
 	TF_16_BIT,
 
-	TF_32_BIT_RGBA		// custom texture
+	TF_32_BIT_RGBA,		// custom texture
+
+	TF_UNTEXTURED		// flat or gouraud primitive, samples no texture
 } TexFormat;
 
 

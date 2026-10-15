@@ -1544,6 +1544,7 @@ GTEShader g_gte_shader_4;
 GTEShader g_gte_shader_8;
 GTEShader g_gte_shader_16;
 GTEShader g_gte_shader_32_rgba;
+GTEShader g_gte_shader_untextured;
 
 #if USE_OPENGL
 
@@ -1802,6 +1803,27 @@ const char* gte_shader_32_rgba =
 	"	}\n"
 	"#endif\n";
 
+// An untextured primitive draws its vertex colour unscaled. Sampling the white
+// texture through a VRAM shader would decode it as a 5-bit texel, 31/32 per
+// channel. The constant alpha 0.5 and stp 1 are what an STP-set white texel
+// decodes to, so each blend mode keeps its weights.
+const char* gte_shader_untextured =
+	"varying vec4 v_texcoord;\n"
+	"varying vec4 v_color;\n"
+	"varying vec4 v_page_clut;\n"
+	"varying float v_z;\n"
+	"#ifdef VERTEX\n"
+	GTE_VERTEX_SHADER
+	"#else\n"
+	GPU_STP_UNIFORMS
+	"	void main() {\n"
+	"		fragColor = vec4(1.0, 1.0, 1.0, 0.5);\n"
+	"		float stp = 1.0;\n"
+	GPU_DITHERING
+	GPU_STP_BLEND
+	"	}\n"
+	"#endif\n";
+
 int GR_Shader_CheckShaderStatus(GLuint shader)
 {
 	char info[1024];
@@ -2016,6 +2038,7 @@ void GR_InitialisePSXShaders()
 	GR_CompilePSXShader(&g_gte_shader_8, gte_shader_8);
 	GR_CompilePSXShader(&g_gte_shader_16, gte_shader_16);
 	GR_CompilePSXShader(&g_gte_shader_32_rgba, gte_shader_32_rgba);
+	GR_CompilePSXShader(&g_gte_shader_untextured, gte_shader_untextured);
 }
 
 int GR_InitialisePSX()
@@ -2356,6 +2379,15 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat)
 		u_stpBlendLoc = g_gte_shader_32_rgba.stpBlendLoc;
 		u_texelSelectLoc = g_gte_shader_32_rgba.texelSelectLoc;
 		u_texelSizeLoc = g_gte_shader_32_rgba.texelSizeLoc;
+		break;
+	case TF_UNTEXTURED:
+		GR_SetShader(g_gte_shader_untextured.shader);
+		u_bilinearFilterLoc = -1;
+		u_projectionLoc = g_gte_shader_untextured.projectionLoc;
+		u_projection3DLoc = g_gte_shader_untextured.projection3DLoc;
+		u_stpBlendLoc = g_gte_shader_untextured.stpBlendLoc;
+		u_texelSelectLoc = g_gte_shader_untextured.texelSelectLoc;
+		u_texelSizeLoc = -1;
 		break;
 	}
 

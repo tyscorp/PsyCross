@@ -682,7 +682,7 @@ static void AddSplit(bool semiTrans, bool textured)
 	GPUDrawSplit& curSplit = g_splits[g_splitIndex];
 
 	BlendMode blendMode = semiTrans ? GET_TPAGE_BLEND(tpage) : BM_NONE;
-	TexFormat texFormat = GET_TPAGE_FORMAT(tpage);
+	TexFormat texFormat = textured ? GET_TPAGE_FORMAT(tpage) : TF_UNTEXTURED;
 	TextureID textureId = textured ? g_vramTexture : g_whiteTexture;
 
 	if (textured && overrideTexture != 0)
