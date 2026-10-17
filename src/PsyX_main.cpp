@@ -88,7 +88,9 @@ int g_psyx_null_gpu = 0;
  * no window exists while the intr thread / SPU / SDL still need teardown. */
 static int g_psyx_core_up = 0;
 SDL_Mutex* g_intrMutex = NULL;
-volatile char g_stopIntrThread = 0;
+/* Nonzero asks the interrupt thread (or the Emscripten timeout loop) to stop.
+ * Written on the main thread and read on the interrupt thread, so atomic. */
+static SDL_AtomicInt g_stopIntrThread;
 
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 extern "C" {
@@ -142,7 +144,7 @@ void emIntrCallback(void* userData)
 EM_BOOL emIntrCallback2(double time, void* userData)
 {
 	emIntrCallback(userData);
-	return g_stopIntrThread ? EM_FALSE : EM_TRUE;
+	return SDL_GetAtomicInt(&g_stopIntrThread) ? EM_FALSE : EM_TRUE;
 }
 
 #endif
@@ -157,15 +159,26 @@ int PsyX_Sys_SetVMode(int mode)
 	{
 		//if(g_emIntrInterval != -1)
 		//	emscripten_clear_interval(g_emIntrInterval);
-		g_stopIntrThread = 1;
+		SDL_SetAtomicInt(&g_stopIntrThread, 1);
 
 		emscripten_sleep(100);
 
-		g_stopIntrThread = 0;
+		SDL_SetAtomicInt(&g_stopIntrThread, 0);
 		emscripten_set_timeout_loop(emIntrCallback2, 1.0, NULL);
 	}
 #endif
 
+	return old;
+}
+
+PsyX_VSyncCallback PsyX_Sys_SwapVSyncCallback(PsyX_VSyncCallback f)
+{
+	// SDL_LockMutex ignores a NULL mutex: before PsyX_Sys_InitialiseCore no
+	// interrupt thread reads the callback.
+	SDL_LockMutex(g_intrMutex);
+	PsyX_VSyncCallback old = vsync_callback;
+	vsync_callback = f;
+	SDL_UnlockMutex(g_intrMutex);
 	return old;
 }
 
@@ -182,33 +195,46 @@ int PsyX_Sys_GetVBlankCount()
 	return g_psxSysCounters[PsxCounter_VBLANK];
 }
 
+// Interrupt thread: one vblank (vsync_callback, then the VBLANK counter) per
+// timestep of the current video mode. It sleeps until each vblank's deadline
+// instead of polling the clock. Deadlines advance by whole timesteps from the
+// thread's start, so sleep overshoot delays one vblank without shifting the
+// next; after a stall longer than a timestep (a debugger, a suspend) the
+// thread delivers one vblank and re-bases, never a burst.
 int intrThreadMain(void* data)
 {
 	Util_InitHPCTimer(&g_vblTimer);
 
-	while (!g_stopIntrThread)
-	{
-		// step counters
-		{
-			const double timestep = g_vmode == MODE_NTSC ? FIXED_TIME_STEP_NTSC : FIXED_TIME_STEP_PAL;
-			const double vblDelta = Util_GetHPCTime(&g_vblTimer, 0);
+	double nextVbl = 0.0;
 
-			if (vblDelta > timestep)
-			{
-				SDL_LockMutex(g_intrMutex);
-				
-				if (vsync_callback)
-					vsync_callback();
-				
-				SDL_UnlockMutex(g_intrMutex);
-				
-				// do vblank events
-				g_psxSysCounters[PsxCounter_VBLANK]++;
-			
-				Util_GetHPCTime(&g_vblTimer, 1);
-			}
-			
+	while (!SDL_GetAtomicInt(&g_stopIntrThread))
+	{
+		const double timestep = g_vmode == MODE_NTSC ? FIXED_TIME_STEP_NTSC : FIXED_TIME_STEP_PAL;
+
+		if (nextVbl == 0.0)
+			nextVbl = timestep;
+
+		const double now = Util_GetHPCTime(&g_vblTimer, 0);
+
+		if (now < nextVbl)
+		{
+			SDL_DelayNS((Uint64)((nextVbl - now) * 1e9) + 1);
+			continue;
 		}
+
+		SDL_LockMutex(g_intrMutex);
+
+		if (vsync_callback)
+			vsync_callback();
+
+		SDL_UnlockMutex(g_intrMutex);
+
+		// do vblank events
+		g_psxSysCounters[PsxCounter_VBLANK]++;
+
+		nextVbl += timestep;
+		if (nextVbl <= now)
+			nextVbl = now + timestep;
 	}
 
 	return 0;
@@ -220,18 +246,22 @@ static int PsyX_Sys_InitialiseCore()
 	Util_InitHPCTimer(&g_vblTimer);
 #else
 
+	// The thread locks g_intrMutex from its first vblank: create it first.
+	g_intrMutex = SDL_CreateMutex();
+	if (NULL == g_intrMutex)
+	{
+		eprinterr("SDL_CreateMutex failed: %s\n", SDL_GetError());
+		return 0;
+	}
+
+	SDL_SetAtomicInt(&g_stopIntrThread, 0);
 	g_intrThread = SDL_CreateThread(intrThreadMain, "psyX_intr", NULL);
 
 	if (NULL == g_intrThread)
 	{
 		eprinterr("SDL_CreateThread failed: %s\n", SDL_GetError());
-		return 0;
-	}
-	
-	g_intrMutex = SDL_CreateMutex();
-	if (NULL == g_intrMutex)
-	{
-		eprinterr("SDL_CreateMutex failed: %s\n", SDL_GetError());
+		SDL_DestroyMutex(g_intrMutex);
+		g_intrMutex = NULL;
 		return 0;
 	}
 #endif
@@ -1128,12 +1158,14 @@ void PsyX_Shutdown()
 	// quit vblank thread
 	if (g_intrThread)
 	{
-		g_stopIntrThread = 1;
+		SDL_SetAtomicInt(&g_stopIntrThread, 1);
 
 		int returnValue;
 		SDL_WaitThread(g_intrThread, &returnValue);
+		g_intrThread = NULL;
 
 		SDL_DestroyMutex(g_intrMutex);
+		g_intrMutex = NULL;
 	}
 
 	/* GL teardown must precede SDL_DestroyWindow. Destroying the last

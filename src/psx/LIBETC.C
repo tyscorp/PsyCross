@@ -28,9 +28,7 @@ int ResetCallback(void)
 	 * 32-bit MIPS, lossy on 64-bit hosts. Callers only use it as an opaque
 	 * "different from last time" sentinel, so the truncation is OK. Cast
 	 * through uintptr_t to silence the -fpermissive precision warning. */
-	int old = (int)(uintptr_t)vsync_callback;
-	vsync_callback = NULL;
-	return old;
+	return (int)(uintptr_t)PsyX_Sys_SwapVSyncCallback(NULL);
 }
 
 int VSync(int mode)
@@ -55,9 +53,7 @@ int VSync(int mode)
 
 int VSyncCallback(void(*f)(void))
 {
-	int old = (int)(uintptr_t)vsync_callback;  /* see ResetCallback */
-	vsync_callback = f;
-	return old;
+	return (int)(uintptr_t)PsyX_Sys_SwapVSyncCallback(f);  /* see ResetCallback */
 }
 
 int SetVideoMode(int mode)
