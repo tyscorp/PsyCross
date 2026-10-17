@@ -24,19 +24,61 @@
 #define FEED_BUFFERS       48
 #define FEED_BUF_FRAMES    256            /* frames per queued device buffer */
 #define FEED_SILENCE_MIN   (2 * FEED_PERIOD) /* queued while no data plays */
-/* Rate estimator: produced over consumed frames per window of consumed
- * frames, folded into the estimate with weight FEED_RATE_ALPHA. Depth
- * controller: the depth error over the target, smoothed per pump with
- * weight FEED_ERR_BETA, trims the ratio proportionally (FEED_KP) and
- * through an integral (FEED_KI per pump); trim and integral are limited to
- * FEED_TRIM_MAX. The constants were chosen on a model of the synthetic
- * device below (drift +-0.5% and +-2.4%, 10 seeds each, 130 s). */
-#define FEED_RATE_WINDOW   (FEED_RATE * 2)
-#define FEED_RATE_ALPHA    0.2
-#define FEED_ERR_BETA      0.2
-#define FEED_KP            0.03
-#define FEED_KI            0.001
-#define FEED_TRIM_MAX      0.02
+/* Ratio controller. Every move of the ratio is a pitch change, so the ratio
+ * follows the producer/device rate and leaves the depth alone while it stays
+ * near the target; the depth is corrected only past a deadband.
+ *
+ * Rate: the slope of a linear fit of frames pushed against frames the device
+ * consumed, exponentially weighted with time constant FEED_RATE_TAU of device
+ * time (an equal-weight fit while the window is younger than that); the
+ * window restarts at a hold's release and at a nominal-rate change, and the
+ * slope replaces the nominal rate once the window spans FEED_RATE_MIN_SPAN.
+ * A fit over the whole window averages out the producer's bursts, which move
+ * the pushed count by up to a stall's catch-up at any one instant.
+ *
+ * Depth: frames of data queued at the device plus the FIFO in output frames;
+ * queued silence never counts. Data starts behind the queued silence once
+ * the silence and the FIFO together reach the target (refill), so the data
+ * depth reaches the target as the silence plays out. The depth is smoothed with
+ * time constant FEED_DEPTH_TAU of device time and seeded at the target when
+ * data starts, so the error starts at 0. The error to the target is 0 within
+ * FEED_DEADBAND, which spans the sawtooth the depth runs between a device
+ * period's consumption and a VBL's push; past it the error trims the ratio
+ * proportionally (FEED_KP) and through an integral (FEED_KI per device
+ * second), the sum and the integral each limited to FEED_TRIM_MAX (3.5
+ * cents).
+ *
+ * Rescue: a smoothed depth more than FEED_RESCUE_BAND past the deadband (a
+ * rate the fit has not caught yet, such as a device several percent off the
+ * producer) adds a trim proportional to the depth error (FEED_KR), limited
+ * to FEED_TRIM_RESCUE, until the depth is back at the target, so the FIFO
+ * neither underruns nor grows without bound and the burst margin below the
+ * target is restored.
+ *
+ * Slew: the ratio moves toward rate * (1 + trim) by at most FEED_SLEW of
+ * itself per device second (1.7 cents), FEED_SLEW_RESCUE while the rescue
+ * trim is active. While no
+ * data plays the ratio is set directly; it is then inaudible.
+ *
+ * Measured on the synthetic device below (drift 0, +-0.5% and +-2.4%) over
+ * 150 s runs. */
+#define FEED_RATE_TAU      (FEED_RATE * 10.0)
+#define FEED_RATE_MIN_SPAN (FEED_RATE * 1.0)
+#define FEED_DEPTH_TAU     (FEED_RATE * 0.25)
+#define FEED_DEADBAND      (FEED_PERIOD + 737)
+#define FEED_KP            0.02
+#define FEED_KI            0.0005
+#define FEED_TRIM_MAX      0.002
+#define FEED_RESCUE_BAND   256
+#define FEED_KR            0.1
+#define FEED_TRIM_RESCUE   0.02
+#define FEED_SLEW          0.001
+#define FEED_SLEW_RESCUE   0.05
+/* Pitch instrument: the ratio at every pump while data plays, in cents
+ * (1200 log2 ratio), binned at FEED_PITCH_RES cents over +-FEED_PITCH_SPAN. */
+#define FEED_PITCH_RES     0.05
+#define FEED_PITCH_SPAN    400.0
+#define FEED_PITCH_BINS    16000
 
 namespace {
 
@@ -52,8 +94,14 @@ struct Feed {
 	double    ratio = 1.0;   /* input frames per output frame */
 	double    rate = 1.0;    /* producer/device rate estimate */
 	double    nominal = 1.0; /* the producer's nominal rate (the host's speed) */
-	double    err = 0.0;     /* smoothed depth error */
+	double    depth_s = 0.0; /* smoothed depth, output frames */
 	double    integ = 0.0;   /* integral trim */
+	int       rescue = 0;    /* the rescue trim is active: the sign of the depth error that set it */
+	uint64_t  ctl_consumed = 0;  /* consumed frames at the last controller update */
+	/* Rate fit: frames pushed (y) against frames consumed (x) since the
+	 * window start, exponentially weighted means and (co)variances. */
+	double    fit_mx = 0.0, fit_my = 0.0, fit_cxx = 0.0, fit_cxy = 0.0, fit_span = 0.0, fit_x = 0.0;
+	int       fit_n = 0;
 	int       hold = 1;      /* the producer is not real-time; the feed starts held */
 	int       playing = 0;   /* data (not silence) is being queued */
 
@@ -93,6 +141,9 @@ struct Feed {
 	uint64_t  win_pushed0 = 0, win_consumed0 = 0;
 	int       depth_min = 1 << 30;
 	uint32_t  depth_hist[64] = {};     /* depth at a device period, 128-frame bins */
+	uint32_t  pitch_hist[FEED_PITCH_BINS] = {};
+	uint64_t  pitch_n = 0;
+	double    pitch_lo = 0.0, pitch_hi = 0.0;  /* extreme ratios, cents */
 } g_feed;
 
 int16_t s_fill[FEED_BUF_FRAMES * 2];
@@ -120,6 +171,24 @@ int device_queued(void)
 	return q - off;
 }
 
+/** @brief Frames of data queued at the device and not yet consumed (queued silence excluded). */
+int device_queued_data(void)
+{
+	if (g_feed.sim)
+		return g_feed.sim_queued;
+	int q = 0;
+	for (int i = 0; i < g_feed.queue_n; i++)
+		if (!g_feed.buf_silence[g_feed.queue_order[i]])
+			q += g_feed.buf_frames[g_feed.queue_order[i]];
+	if (g_feed.queue_n > 0 && !g_feed.buf_silence[g_feed.queue_order[0]])
+	{
+		ALint off = 0;
+		alGetSourcei(g_feed.source, AL_SAMPLE_OFFSET, &off);
+		q -= off;
+	}
+	return q;
+}
+
 /** @brief Record the depth at one device period while playing. */
 void note_depth(int depth)
 {
@@ -130,6 +199,51 @@ void note_depth(int depth)
 	if (bin < 0) bin = 0;
 	if (bin > 63) bin = 63;
 	g_feed.depth_hist[bin]++;
+}
+
+/** @brief Record the ratio of one pump while data plays into the pitch histogram. */
+void note_pitch(void)
+{
+	if (!g_feed.playing) return;
+	const double c = 1200.0 * log2(g_feed.ratio);
+	if (!g_feed.pitch_n || c < g_feed.pitch_lo) g_feed.pitch_lo = c;
+	if (!g_feed.pitch_n || c > g_feed.pitch_hi) g_feed.pitch_hi = c;
+	long bin = lrint((c + FEED_PITCH_SPAN) / FEED_PITCH_RES);
+	if (bin < 0) bin = 0;
+	if (bin >= FEED_PITCH_BINS) bin = FEED_PITCH_BINS - 1;
+	g_feed.pitch_hist[bin]++;
+	g_feed.pitch_n++;
+}
+
+/** @brief Fill the pitch statistics: the median ratio in cents, and the 99th percentile and the extreme of the per-pump deviation from it.
+ * @param out The stats to fill. */
+void pitch_stats(PsyX_SPUFeed_Stats* out)
+{
+	out->pitch_n = g_feed.pitch_n;
+	if (!g_feed.pitch_n) return;
+	uint64_t acc = 0;
+	const uint64_t half = (g_feed.pitch_n + 1) / 2;
+	int med = 0;
+	for (int i = 0; i < FEED_PITCH_BINS; i++)
+	{
+		acc += g_feed.pitch_hist[i];
+		if (acc >= half) { med = i; break; }
+	}
+	const double med_c = med * FEED_PITCH_RES - FEED_PITCH_SPAN;
+	static uint32_t dev[FEED_PITCH_BINS];
+	memset(dev, 0, sizeof(dev));
+	for (int i = 0; i < FEED_PITCH_BINS; i++)
+		dev[abs(i - med)] += g_feed.pitch_hist[i];
+	const uint64_t want = (uint64_t)ceil(0.99 * (double)g_feed.pitch_n);
+	acc = 0;
+	for (int i = 0; i < FEED_PITCH_BINS; i++)
+	{
+		acc += dev[i];
+		if (acc >= want) { out->pitch_p99_c = i * FEED_PITCH_RES; break; }
+	}
+	out->pitch_med_c = med_c;
+	const double lo = g_feed.pitch_lo - med_c, hi = g_feed.pitch_hi - med_c;
+	out->pitch_max_c = fabs(lo) > fabs(hi) ? lo : hi;
 }
 
 /** @brief Write one timeline line: wall milliseconds since the log opened (a genuine wall-time read: the log times the host against the device), the event, the host's tag, the phase, and the counters. */
@@ -158,19 +272,23 @@ void log_periodic(void)
 	log_event("tick");
 }
 
-/** @brief Restart the rate window (after a hold or a nominal-rate change). */
+/** @brief Restart the rate fit (after a hold or a nominal-rate change). */
 void reset_window(void)
 {
 	g_feed.win_pushed0 = g_feed.pushed;
 	g_feed.win_consumed0 = g_feed.consumed;
+	g_feed.fit_n = 0;
+	g_feed.fit_span = 0.0;
 }
 
-/** @brief Update the producer/device rate estimate from the frames pushed and consumed over the last window of consumed frames.
+/** @brief Add the current frames pushed and consumed to the rate fit and take its slope as the producer/device rate once the window spans FEED_RATE_MIN_SPAN.
  *
  * Consumed frames include the silence the device plays while no data is
- * queued, so the estimate measures the device's clock even while the
- * producer runs slower than it. A held producer pushes nothing the device
- * plays, so a hold keeps the window restarting instead of measuring. */
+ * queued, so the fit measures the device's clock even while the producer
+ * runs slower than it. A held producer pushes nothing the device plays, so
+ * a hold keeps the window restarting instead of measuring. A sample is
+ * added only when the device has consumed frames since the last one; its
+ * weight is the device time since then. */
 void update_rate(void)
 {
 	if (g_feed.hold)
@@ -178,15 +296,34 @@ void update_rate(void)
 		reset_window();
 		return;
 	}
-	const uint64_t dc = g_feed.consumed - g_feed.win_consumed0;
-	if (dc < FEED_RATE_WINDOW) return;
-	const uint64_t dp = g_feed.pushed - g_feed.win_pushed0;
-	const double meas = (double)dp / (double)dc;
-	g_feed.rate = g_feed.rate * (1.0 - FEED_RATE_ALPHA) + meas * FEED_RATE_ALPHA;
-	if (g_feed.rate < 0.05) g_feed.rate = 0.05;
-	if (g_feed.rate > 8.0) g_feed.rate = 8.0;
-	g_feed.win_pushed0 = g_feed.pushed;
-	g_feed.win_consumed0 = g_feed.consumed;
+	const double x = (double)(g_feed.consumed - g_feed.win_consumed0);
+	const double y = (double)(g_feed.pushed - g_feed.win_pushed0);
+	if (g_feed.fit_n == 0)
+	{
+		g_feed.fit_mx = x;
+		g_feed.fit_my = y;
+		g_feed.fit_cxx = g_feed.fit_cxy = 0.0;
+		g_feed.fit_x = x;
+		g_feed.fit_n = 1;
+		return;
+	}
+	const double dx = x - g_feed.fit_x;
+	if (dx <= 0.0) return;
+	g_feed.fit_x = x;
+	g_feed.fit_span += dx;
+	double a = 1.0 - exp(-dx / FEED_RATE_TAU);
+	if (a < dx / g_feed.fit_span) a = dx / g_feed.fit_span;
+	const double ex = x - g_feed.fit_mx, ey = y - g_feed.fit_my;
+	g_feed.fit_mx += a * ex;
+	g_feed.fit_my += a * ey;
+	g_feed.fit_cxx = (1.0 - a) * (g_feed.fit_cxx + a * ex * ex);
+	g_feed.fit_cxy = (1.0 - a) * (g_feed.fit_cxy + a * ex * ey);
+	g_feed.fit_n++;
+	if (g_feed.fit_span < FEED_RATE_MIN_SPAN || g_feed.fit_cxx <= 0.0) return;
+	double r = g_feed.fit_cxy / g_feed.fit_cxx;
+	if (r < 0.05) r = 0.05;
+	if (r > 8.0) r = 8.0;
+	g_feed.rate = r;
 }
 
 /** @brief One output frame from the FIFO at the current ratio (4-point cubic Hermite); 0 when fewer than three frames are queued. */
@@ -222,21 +359,43 @@ int resample_frame(int16_t* out)
 	return 1;
 }
 
-/** @brief Set the resampling ratio: the rate estimate trimmed by the smoothed depth error (proportional and integral, each limited to FEED_TRIM_MAX). */
-void update_ratio(int depth)
+/** @brief Limit `v` to +-`lim`.
+ * @param v The value.
+ * @param lim The non-negative limit.
+ * @return `v` clamped to [-lim, lim]. */
+double clampd(double v, double lim)
 {
-	if (g_feed.playing)
+	return v > lim ? lim : (v < -lim ? -lim : v);
+}
+
+/** @brief Set the resampling ratio: the rate estimate, trimmed by the smoothed depth's error past the deadband (and by the rescue trim far past it), approached at a limited slew.
+ * @param depth Frames of data queued at the device plus the FIFO in output frames. */
+void update_ratio(double depth)
+{
+	const double dt = (double)(g_feed.consumed - g_feed.ctl_consumed);
+	g_feed.ctl_consumed = g_feed.consumed;
+	if (!g_feed.playing)
 	{
-		const double e = (double)(depth - FEED_TARGET) / (double)FEED_TARGET;
-		g_feed.err = g_feed.err * (1.0 - FEED_ERR_BETA) + e * FEED_ERR_BETA;
-		g_feed.integ += FEED_KI * g_feed.err;
-		if (g_feed.integ > FEED_TRIM_MAX) g_feed.integ = FEED_TRIM_MAX;
-		if (g_feed.integ < -FEED_TRIM_MAX) g_feed.integ = -FEED_TRIM_MAX;
+		g_feed.rescue = 0;
+		g_feed.ratio = g_feed.rate;
+		return;
 	}
-	double trim = FEED_KP * g_feed.err + g_feed.integ;
-	if (trim > FEED_TRIM_MAX) trim = FEED_TRIM_MAX;
-	if (trim < -FEED_TRIM_MAX) trim = -FEED_TRIM_MAX;
-	g_feed.ratio = g_feed.rate * (1.0 + trim);
+	if (dt > 0.0)
+		g_feed.depth_s += (1.0 - exp(-dt / FEED_DEPTH_TAU)) * (depth - g_feed.depth_s);
+	const double e = g_feed.depth_s - FEED_TARGET;
+	const double mag = fabs(e) - FEED_DEADBAND;
+	const double e_db = mag > 0.0 ? copysign(mag, e) / FEED_TARGET : 0.0;
+	g_feed.integ = clampd(g_feed.integ + FEED_KI * e_db * dt / FEED_RATE, FEED_TRIM_MAX);
+	double trim = clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
+	if (mag > FEED_RESCUE_BAND)
+		g_feed.rescue = e < 0.0 ? -1 : 1;
+	else if (g_feed.rescue * e <= 0.0)
+		g_feed.rescue = 0;
+	if (g_feed.rescue)
+		trim += clampd(FEED_KR * e / FEED_TARGET, FEED_TRIM_RESCUE);
+	const double want = g_feed.rate * (1.0 + trim);
+	const double step = (g_feed.rescue ? FEED_SLEW_RESCUE : FEED_SLEW) * g_feed.ratio * dt / FEED_RATE;
+	g_feed.ratio += clampd(want - g_feed.ratio, step);
 	if (g_feed.ratio < 0.05) g_feed.ratio = 0.05;
 	if (g_feed.ratio > 8.0) g_feed.ratio = 8.0;
 }
@@ -257,21 +416,25 @@ int queue_al(int n, int silence)
 	return 1;
 }
 
-/** @brief Queue resampled data up to the target depth, start data once the FIFO holds the target, and keep the device fed with silence while no data plays.
+/** @brief Queue resampled data up to the target depth, start data once the queued silence plus the FIFO reach the target, and keep the device fed with silence while no data plays.
  *
  * The device never runs dry: while data is not playing (startup, a hold,
  * after an underrun) silence keeps FEED_SILENCE_MIN queued, so the frames
- * it consumes keep measuring its clock. */
+ * it consumes keep measuring its clock. Data starts behind that silence and
+ * the producer keeps pushing while it plays out, so data starts once the
+ * silence and the FIFO together reach the target: the data depth reaches
+ * the target as the silence ends. */
 void refill(void)
 {
 	int queued = device_queued();
-	update_ratio(queued + (int)(g_feed.count / g_feed.ratio));
-	if (!g_feed.playing && !g_feed.hold && (double)g_feed.count / g_feed.ratio >= FEED_TARGET)
+	update_ratio(device_queued_data() + g_feed.count / g_feed.ratio);
+	if (!g_feed.playing && !g_feed.hold && queued + (double)g_feed.count / g_feed.ratio >= FEED_TARGET)
 	{
 		g_feed.playing = 1;
 		g_feed.primes++;
 		g_feed.ph[g_feed.phase].primes++;
-		g_feed.err = 0.0;
+		g_feed.depth_s = FEED_TARGET;
+		g_feed.integ = 0.0;
 		log_event("prime");
 	}
 	if (g_feed.playing)
@@ -477,6 +640,7 @@ extern "C" void PsyX_SPUFeed_Pump(void)
 		reclaim_al();
 	update_rate();
 	refill();
+	note_pitch();
 	log_periodic();
 	SDL_UnlockMutex(g_feed.mx);
 }
@@ -494,7 +658,6 @@ extern "C" void PsyX_SPUFeed_SetHold(int on)
 		 * restarts from zero: an error integrated before the hold
 		 * measured a FIFO the release discards. */
 		g_feed.playing = 0;
-		g_feed.err = 0.0;
 		g_feed.integ = 0.0;
 		if (!on)
 		{
@@ -598,6 +761,7 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->fifo = g_feed.count;
 	out->data_out = g_feed.data_out;
 	out->silence_out = g_feed.silence_out;
+	pitch_stats(out);
 	for (int i = 0; i < PSYX_SPUFEED_PHASES; i++)
 	{
 		out->phase[i] = g_feed.ph[i];

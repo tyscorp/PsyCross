@@ -45,6 +45,11 @@ typedef struct PsyX_SPUFeed_Stats {
 	unsigned int fifo;              /* frames in the FIFO now */
 	unsigned long long data_out;    /* output frames of data the device consumed */
 	unsigned long long silence_out; /* output frames of silence the device consumed */
+	/* Pitch: the ratio at every pump while data plays, in cents. */
+	unsigned long long pitch_n;     /* pumps sampled */
+	double pitch_med_c;             /* median ratio */
+	double pitch_p99_c;             /* 99th percentile of |ratio - median| */
+	double pitch_max_c;             /* the sample farthest from the median, signed */
 	PsyX_SPUFeed_PhaseStats phase[PSYX_SPUFEED_PHASES];
 	char phase_name[PSYX_SPUFEED_PHASES][16];
 } PsyX_SPUFeed_Stats;
