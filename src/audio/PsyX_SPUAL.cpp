@@ -633,23 +633,39 @@ static void SPUAL_DecodeBlock(uint32_t addr, int16_t* out, int16_t* old, int16_t
 	*older = (int16_t)oo;
 }
 
+/** @brief The SPU's 4-point gaussian interpolation of four consecutive samples at an interpolation index.
+ *
+ * psx-spx "4-Point Gaussian Interpolation":
+ * out = (g[0FFh-i]*oldest SAR 15) + (g[1FFh-i]*older SAR 15)
+ *     + (g[100h+i]*old SAR 15) + (g[000h+i]*new SAR 15).
+ * At i = 0 the output is centred on `older` (weight 1FFh); i moves it
+ * toward `old`.
+ * @param i Interpolation index, 0..FFh.
+ * @param oldest The sample before `older`.
+ * @param older The sample the output sits on at i = 0.
+ * @param old The sample the output approaches as i rises.
+ * @param newest The sample after `old`.
+ * @return The interpolated sample. */
+static int32_t SPUAL_Gauss4(int i, int32_t oldest, int32_t older, int32_t old, int32_t newest)
+{
+	int32_t out = ((int32_t)kGauss[0x0FF - i] * oldest) >> 15;
+	out += ((int32_t)kGauss[0x1FF - i] * older) >> 15;
+	out += ((int32_t)kGauss[0x100 + i] * old) >> 15;
+	out += ((int32_t)kGauss[0x000 + i] * newest) >> 15;
+	return out;
+}
+
 /** @brief The voice's 4-point gaussian interpolation at its pitch counter.
  *
- * psx-spx "4-Point Gaussian Interpolation": i = counter bits 4-11;
- * out = (g[0FFh-i]*oldest SAR 15) + (g[1FFh-i]*older SAR 15)
- *     + (g[100h+i]*old SAR 15) + (g[000h+i]*new SAR 15),
- * with new the sample the counter's bits 12 and up select.
+ * i = counter bits 4-11; the newest of the four samples is the one the
+ * counter's bits 12 and up select.
  * @param v The voice.
  * @return The interpolated sample. */
 static int32_t SPUAL_Voice_Gauss(const SPUALVoice* v)
 {
 	const int i = (v->counter >> 4) & 0xFF;
 	const int k = (int)(v->counter >> 12) + 3;
-	int32_t out = ((int32_t)kGauss[0x0FF - i] * v->decoded[k - 3]) >> 15;
-	out += ((int32_t)kGauss[0x1FF - i] * v->decoded[k - 2]) >> 15;
-	out += ((int32_t)kGauss[0x100 + i] * v->decoded[k - 1]) >> 15;
-	out += ((int32_t)kGauss[0x000 + i] * v->decoded[k]) >> 15;
-	return out;
+	return SPUAL_Gauss4(i, v->decoded[k - 3], v->decoded[k - 2], v->decoded[k - 1], v->decoded[k]);
 }
 
 // ─── Voice head ────────────────────────────────────────────────────
@@ -829,30 +845,74 @@ static uint32_t SPUAL_Override_Step(const SPUALVoice* v, const SPUALOverridePCM*
 	return (uint32_t)(num / 44100u);
 }
 
-/** @brief Linear interpolation of override PCM at a 1/65536 position; 0 past the end. */
-static int32_t SPUAL_Override_At(const SPUALOverridePCM* p, int64_t pos)
+/** @brief The voice's override loop window: the window the file carries, else the whole PCM; length 0 when the voice does not loop.
+ * @param v The voice.
+ * @param p Its override PCM.
+ * @param ls Receives the window's first sample.
+ * @param ll Receives the window's length in samples. */
+static void SPUAL_Override_LoopWindow(const SPUALVoice* v, const SPUALOverridePCM* p, int* ls, int* ll)
 {
-	const int64_t idx = pos >> 16;
-	if (idx < 0 || idx >= p->count) return 0;
-	const int32_t a = p->pcm[idx];
-	const int32_t b = idx + 1 < p->count ? p->pcm[idx + 1] : a;
-	const int32_t f = (int32_t)(pos & 0xFFFF);
-	return a + (((b - a) * f) >> 16);
+	*ls = 0;
+	*ll = v->ov_loops ? p->count : 0;
+	if (v->ov_loops && v->ov_loop_len > 0 && v->ov_loop_start >= 0 && v->ov_loop_start + v->ov_loop_len <= p->count)
+	{
+		*ls = v->ov_loop_start;
+		*ll = v->ov_loop_len;
+	}
 }
 
-/** @brief Wrap a looping override position into its loop window (the window the file carries, else the whole PCM). */
+/** @brief Override PCM sample `j` of the played sequence: an index at or past a loop window's end folds back into the window; 0 outside the PCM.
+ * @param p The override PCM.
+ * @param j Sample index in the played sequence (the PCM up to the window's end, then the window repeated).
+ * @param ls Loop window start.
+ * @param ll Loop window length, 0 for no loop.
+ * @return The sample. */
+static int32_t SPUAL_Override_Sample(const SPUALOverridePCM* p, int64_t j, int ls, int ll)
+{
+	if (ll > 0 && j >= (int64_t)ls + ll)
+		j = ls + (j - ls) % ll;
+	if (j < 0 || j >= p->count) return 0;
+	return p->pcm[j];
+}
+
+/** @brief Override PCM at a 1/65536 position in the played sequence, interpolated by the SPU's 4-point gaussian; 0 past the end.
+ *
+ * The position's integer part is the sample the kernel sits on at
+ * fraction 0 (its `older` tap) and fraction bits 8-15 are the
+ * interpolation index, so the output has the timing of straight-line
+ * interpolation between that sample and the next. Every tap reads the
+ * played sequence (SPUAL_Override_Sample), so across a loop seam the taps
+ * are the window's last samples followed by its first.
+ * @param p The override PCM.
+ * @param pos Position in 1/65536 samples.
+ * @param ls Loop window start.
+ * @param ll Loop window length, 0 for no loop.
+ * @return The interpolated sample. */
+static int32_t SPUAL_Override_At(const SPUALOverridePCM* p, int64_t pos, int ls, int ll)
+{
+	const int64_t idx = pos >> 16;
+	if (idx < 0 || (ll <= 0 && idx >= p->count)) return 0;
+	return SPUAL_Gauss4((int)((pos >> 8) & 0xFF), SPUAL_Override_Sample(p, idx - 1, ls, ll),
+	                    SPUAL_Override_Sample(p, idx, ls, ll), SPUAL_Override_Sample(p, idx + 1, ls, ll),
+	                    SPUAL_Override_Sample(p, idx + 2, ls, ll));
+}
+
+/** @brief Bound a looping override position below the loop window's end plus one window length.
+ *
+ * The position counts samples of the played sequence. Subtracting whole
+ * window lengths only above [ls + ll, ls + 2*ll) keeps the position finite
+ * while the sample before it stays a sample of the window, so the oldest
+ * tap after a wrap reads the window's end.
+ * @param v The voice.
+ * @param p Its override PCM. */
 static void SPUAL_Override_Wrap(SPUALVoice* v, const SPUALOverridePCM* p)
 {
-	if (!v->ov_loops || (v->ov_pos >> 16) < p->count) return;
-	int ls = 0, ll = p->count;
-	if (v->ov_loop_len > 0 && v->ov_loop_start >= 0 && v->ov_loop_start + v->ov_loop_len <= p->count)
-	{
-		ls = v->ov_loop_start;
-		ll = v->ov_loop_len;
-	}
+	if (!v->ov_loops) return;
+	int ls, ll;
+	SPUAL_Override_LoopWindow(v, p, &ls, &ll);
 	if (ll <= 0) return;
-	const int64_t end = (int64_t)(ls + ll) << 16;
-	while (v->ov_pos >= end)
+	const int64_t lim = ((int64_t)ls + 2 * (int64_t)ll) << 16;
+	while (v->ov_pos >= lim)
 		v->ov_pos -= (int64_t)ll << 16;
 }
 
@@ -1354,7 +1414,22 @@ extern "C" void PsyX_SPUAL_HostStats(unsigned long long* plays, unsigned long lo
 	if (stream_frames) *stream_frames = s_hsFramesOut;
 }
 
-/** @brief The host inputs' contribution to one output frame: every playing clip at its gain (linear interpolation at the clip's rate) plus the stream frame, advancing each by one output sample.
+/** @brief Host clip sample `j` of channel `ch`; 0 outside the clip.
+ * @param b The clip buffer.
+ * @param j Frame index.
+ * @param ch Channel, 0 for a mono clip.
+ * @return The sample. */
+static int32_t SPUAL_Host_ClipSample(const SPUALHostBuffer* b, int64_t j, int ch)
+{
+	if (j < 0 || j >= b->frames) return 0;
+	return b->pcm[j * b->channels + ch];
+}
+
+/** @brief The host inputs' contribution to one output frame: every playing clip at its gain (the SPU's 4-point gaussian at the clip's rate) plus the stream frame, advancing each by one output sample.
+ *
+ * A clip's position is placed on the kernel as an override position is
+ * (SPUAL_Override_At): its integer part is the `older` tap, fraction bits
+ * 8-15 the interpolation index.
  * @param l Left sum, added to.
  * @param r Right sum, added to.
  * @param speculating The frame belongs to a speculation (stream reads keep their slots). */
@@ -1367,13 +1442,12 @@ static void SPUAL_Host_Sample(int32_t* l, int32_t* r, int speculating)
 		const SPUALHostBuffer* b = &s_hostBuf[v->buf];
 		const int64_t idx = v->pos >> 16;
 		if (idx >= b->frames) { v->buf = 0; continue; }
-		const int32_t f = (int32_t)(v->pos & 0xFFFF);
+		const int gi = (int)((v->pos >> 8) & 0xFF);
 		for (int c = 0; c < 2; c++)
 		{
 			const int ch = b->channels == 2 ? c : 0;
-			const int32_t a = b->pcm[idx * b->channels + ch];
-			const int32_t n = idx + 1 < b->frames ? b->pcm[(idx + 1) * b->channels + ch] : a;
-			const int32_t s = a + (((n - a) * f) >> 16);
+			const int32_t s = SPUAL_Gauss4(gi, SPUAL_Host_ClipSample(b, idx - 1, ch), SPUAL_Host_ClipSample(b, idx, ch),
+			                               SPUAL_Host_ClipSample(b, idx + 1, ch), SPUAL_Host_ClipSample(b, idx + 2, ch));
 			*(c ? r : l) += (int32_t)((float)s * v->gain);
 		}
 		v->pos += v->step;
@@ -1502,7 +1576,11 @@ static void SPUAL_RenderSample(int16_t* out)
 				s_featNoise++;
 			}
 			else if (p)
-				s = SPUAL_Override_At(p, v->ov_pos);
+			{
+				int ls, ll;
+				SPUAL_Override_LoopWindow(v, p, &ls, &ll);
+				s = SPUAL_Override_At(p, v->ov_pos, ls, ll);
+			}
 			else
 				s = SPUAL_Voice_Gauss(v);
 			s = (s * v->adsr_volume) >> 15;
@@ -1541,7 +1619,7 @@ static void SPUAL_RenderSample(int16_t* out)
 				o->serial = 0;
 				continue;
 			}
-			const int32_t s = SPUAL_Override_At(p, o->pos);
+			const int32_t s = SPUAL_Override_At(p, o->pos, 0, 0);
 			sumL += (s * o->gain[0]) >> 15;
 			sumR += (s * o->gain[1]) >> 15;
 			o->pos += o->step;
