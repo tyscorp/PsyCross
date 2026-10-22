@@ -50,6 +50,7 @@ typedef struct PsyX_SPUFeed_Stats {
 	double pitch_med_c;             /* median ratio */
 	double pitch_p99_c;             /* 99th percentile of |ratio - median| */
 	double pitch_max_c;             /* the sample farthest from the median, signed */
+	unsigned long long out_hash;    /* FNV-1a over every data frame queued to the device */
 	PsyX_SPUFeed_PhaseStats phase[PSYX_SPUFEED_PHASES];
 	char phase_name[PSYX_SPUFEED_PHASES][16];
 } PsyX_SPUFeed_Stats;
@@ -75,8 +76,13 @@ void PsyX_SPUFeed_Pump(void);
 void PsyX_SPUFeed_SetHold(int on);
 
 /* The producer's nominal rate relative to real time (1.0; 0.5 when the
- * host runs its guest at half speed). Seeds the rate estimate, which then
- * tracks the drift between the producer's and the device's clocks. */
+ * host runs its guest at half speed). A change steps the rate estimate and
+ * the resampling ratio by new/old at once, so the queued depth holds its
+ * target through the change and the pitch steps with the producer; the
+ * estimate then tracks the drift between the producer's and the device's
+ * clocks. Below 1.0 the depth target grows by twice the excess of one
+ * VBL's push (737/rate output frames) over 737 frames; a depth the change
+ * leaves more than the deadband over the new target is dropped. */
 void PsyX_SPUFeed_SetNominalRate(double rate);
 
 /* The host's phase (an index below PSYX_SPUFEED_PHASES, named on first
@@ -91,7 +97,8 @@ void PsyX_SPUFeed_SetLog(const char* path);
 
 /* Synthetic device for measurement: no OpenAL; the device consumes one
  * 1024-frame period at a time on a virtual clock that runs `drift` faster
- * than the producer's nominal 44.1 kHz (drift -0.024 = device 2.4% slow),
+ * than the producer's 44.1 kHz times its nominal rate (drift -0.024 =
+ * device 2.4% slow),
  * and the producer's pushes arrive with jitter and periodic 45 ms stalls
  * followed by catch-up bursts, from a seeded generator. The device consumes
  * nothing for `start_stall` seconds after the first release from hold. */

@@ -60,12 +60,23 @@
  * trim is active. While no
  * data plays the ratio is set directly; it is then inaudible.
  *
+ * Nominal-rate change (step_nominal): the producer's speed steps (the host
+ * runs its guest faster or slower), so the ratio and the rate estimate step
+ * with it by the new/old factor at once; the controller above only tracks
+ * drift and cannot follow a step within its slew. Below nominal 1 one VBL's
+ * push is 737/nominal output frames: the deadband grows by the push's
+ * excess over 737 frames and the target by twice that, so the depth's low
+ * edge keeps the push gap covered; at or above 1 both keep their values.
+ * A depth the step leaves over the new target is dropped.
+ *
  * Measured on the synthetic device below (drift 0, +-0.5% and +-2.4%) over
  * 150 s runs. */
 #define FEED_RATE_TAU      (FEED_RATE * 10.0)
 #define FEED_RATE_MIN_SPAN (FEED_RATE * 1.0)
 #define FEED_DEPTH_TAU     (FEED_RATE * 0.25)
 #define FEED_DEADBAND      (FEED_PERIOD + 737)
+#define FEED_VBL_FRAMES    737            /* frames of one guest VBL at nominal rate 1 */
+#define FEED_EXCESS_MUL    2              /* target growth per frame of push excess below nominal 1 */
 #define FEED_KP            0.02
 #define FEED_KI            0.0005
 #define FEED_TRIM_MAX      0.002
@@ -94,6 +105,9 @@ struct Feed {
 	double    ratio = 1.0;   /* input frames per output frame */
 	double    rate = 1.0;    /* producer/device rate estimate */
 	double    nominal = 1.0; /* the producer's nominal rate (the host's speed) */
+	int       target = FEED_TARGET;     /* depth target at the nominal rate, output frames */
+	int       deadband = FEED_DEADBAND; /* depth deadband at the nominal rate, output frames */
+	uint32_t  skip_in = 0;              /* pushed frames still to drop after a nominal-rate step */
 	double    depth_s = 0.0; /* smoothed depth, output frames */
 	double    integ = 0.0;   /* integral trim */
 	int       rescue = 0;    /* the rescue trim is active: the sign of the depth error that set it */
@@ -129,6 +143,7 @@ struct Feed {
 	 * (+ the shortfall of a synthetic period that found too little data). */
 	uint64_t  pushed = 0, held = 0, overflow = 0, consumed = 0, pulls = 0, underruns = 0, primes = 0;
 	uint64_t  taken = 0, discarded = 0, data_out = 0, silence_out = 0;
+	uint64_t  out_hash = 0xcbf29ce484222325ULL;  /* FNV-1a over every data frame queued to the device */
 	int       buf_silence[FEED_BUFFERS] = {};
 	int       phase = 0;
 	char      phase_name[PSYX_SPUFEED_PHASES][16] = {};
@@ -382,9 +397,9 @@ void update_ratio(double depth)
 	}
 	if (dt > 0.0)
 		g_feed.depth_s += (1.0 - exp(-dt / FEED_DEPTH_TAU)) * (depth - g_feed.depth_s);
-	const double e = g_feed.depth_s - FEED_TARGET;
-	const double mag = fabs(e) - FEED_DEADBAND;
-	const double e_db = mag > 0.0 ? copysign(mag, e) / FEED_TARGET : 0.0;
+	const double e = g_feed.depth_s - g_feed.target;
+	const double mag = fabs(e) - g_feed.deadband;
+	const double e_db = mag > 0.0 ? copysign(mag, e) / g_feed.target : 0.0;
 	g_feed.integ = clampd(g_feed.integ + FEED_KI * e_db * dt / FEED_RATE, FEED_TRIM_MAX);
 	double trim = clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
 	if (mag > FEED_RESCUE_BAND)
@@ -392,12 +407,22 @@ void update_ratio(double depth)
 	else if (g_feed.rescue * e <= 0.0)
 		g_feed.rescue = 0;
 	if (g_feed.rescue)
-		trim += clampd(FEED_KR * e / FEED_TARGET, FEED_TRIM_RESCUE);
+		trim += clampd(FEED_KR * e / g_feed.target, FEED_TRIM_RESCUE);
 	const double want = g_feed.rate * (1.0 + trim);
 	const double step = (g_feed.rescue ? FEED_SLEW_RESCUE : FEED_SLEW) * g_feed.ratio * dt / FEED_RATE;
 	g_feed.ratio += clampd(want - g_feed.ratio, step);
 	if (g_feed.ratio < 0.05) g_feed.ratio = 0.05;
 	if (g_feed.ratio > 8.0) g_feed.ratio = 8.0;
+}
+
+/** @brief Fold `n` resampled frames of s_fill into the output hash (FNV-1a over the bytes). */
+void hash_frames(int n)
+{
+	const uint8_t* b = (const uint8_t*)s_fill;
+	uint64_t h = g_feed.out_hash;
+	for (int i = 0; i < n * 4; i++)
+		h = (h ^ b[i]) * 0x100000001b3ULL;
+	g_feed.out_hash = h;
 }
 
 /** @brief Queue one device buffer of `n` frames from s_fill (OpenAL only); 0 when no buffer is free. */
@@ -427,24 +452,25 @@ int queue_al(int n, int silence)
 void refill(void)
 {
 	int queued = device_queued();
-	update_ratio(device_queued_data() + g_feed.count / g_feed.ratio);
-	if (!g_feed.playing && !g_feed.hold && queued + (double)g_feed.count / g_feed.ratio >= FEED_TARGET)
+	update_ratio(device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio);
+	if (!g_feed.playing && !g_feed.hold && queued + (double)g_feed.count / g_feed.ratio >= g_feed.target)
 	{
 		g_feed.playing = 1;
 		g_feed.primes++;
 		g_feed.ph[g_feed.phase].primes++;
-		g_feed.depth_s = FEED_TARGET;
+		g_feed.depth_s = g_feed.target;
 		g_feed.integ = 0.0;
 		log_event("prime");
 	}
 	if (g_feed.playing)
 	{
-		while (queued < FEED_TARGET + FEED_BUF_FRAMES)
+		while (queued < g_feed.target + FEED_BUF_FRAMES)
 		{
 			int n = 0;
 			while (n < FEED_BUF_FRAMES && resample_frame(s_fill + n * 2))
 				n++;
 			if (n == 0) break;
+			hash_frames(n);
 			if (g_feed.sim)
 				g_feed.sim_queued += n;
 			else if (!queue_al(n, 0))
@@ -528,10 +554,10 @@ void sim_advance(void)
 	}
 }
 
-/** @brief Advance the synthetic producer clock for `n` pushed frames: nominal time at 44.1 kHz, delayed by a 45 ms stall every 1.5-2.5 s (the pushes after it arrive at once until the schedule is met) and 0-1 ms jitter otherwise. */
+/** @brief Advance the synthetic producer clock for `n` pushed frames: nominal time at 44.1 kHz times the producer's nominal rate, delayed by a 45 ms stall every 1.5-2.5 s (the pushes after it arrive at once until the schedule is met) and 0-1 ms jitter otherwise. */
 void sim_producer_step(int n)
 {
-	g_feed.sim_prod_nominal += (double)n / FEED_RATE;
+	g_feed.sim_prod_nominal += (double)n / (FEED_RATE * g_feed.nominal);
 	double t = g_feed.sim_prod_nominal + (double)(sim_rand() % 1000) * 1e-6;
 	if (g_feed.sim_prod_nominal >= g_feed.sim_next_stall)
 	{
@@ -541,6 +567,49 @@ void sim_producer_step(int n)
 	if (t < g_feed.sim_prod_now)
 		t = g_feed.sim_prod_now;   /* a delayed push holds the ones behind it */
 	g_feed.sim_prod_now = t;
+}
+
+/** @brief Step the producer's nominal rate to `rate`: rescale the rate estimate and the ratio by new/old, size the target for the new push spacing, and drop the depth's surplus over the new target.
+ *
+ * The measured drift carries over; the ratio steps with the producer (a
+ * pitch step, the waveform continuous at the resampler's position). The
+ * FIFO is resampled into the device at the new ratio at once, since at a
+ * slower rate the next push is further away than the device's queue
+ * covers. A depth more than the deadband over the new target (a step up
+ * from a slow rate, whose longer push spacing held more queued) is dropped
+ * from the FIFO's oldest frames and then from the next pushes, so the cut
+ * meets the pitch step where the device's queue ends. The smoothed depth
+ * restarts from the depth at the new ratio, net of the frames still to
+ * drop, which the controller's depth also nets out.
+ * @param rate The new nominal rate, > 0. */
+void step_nominal(double rate)
+{
+	const double k = rate / g_feed.nominal;
+	g_feed.nominal = rate;
+	g_feed.rate = fmin(fmax(g_feed.rate * k, 0.05), 8.0);
+	g_feed.ratio = fmin(fmax(g_feed.ratio * k, 0.05), 8.0);
+	const int excess = rate < 1.0 ? (int)ceil(FEED_VBL_FRAMES / rate) - FEED_VBL_FRAMES : 0;
+	g_feed.target = FEED_TARGET + FEED_EXCESS_MUL * excess;
+	g_feed.deadband = FEED_DEADBAND + excess;
+	g_feed.integ = 0.0;
+	g_feed.rescue = 0;
+	g_feed.skip_in = 0;
+	reset_window();
+	if (!g_feed.open && !g_feed.sim)
+		return;
+	const double surplus = device_queued_data() + g_feed.count / g_feed.ratio - g_feed.target;
+	if (g_feed.playing && surplus > g_feed.deadband)
+	{
+		uint32_t drop = (uint32_t)(surplus * g_feed.ratio);
+		const uint32_t now = drop < g_feed.count ? drop : g_feed.count;
+		g_feed.tail = (g_feed.tail + now) % FEED_FIFO_FRAMES;
+		g_feed.count -= now;
+		g_feed.discarded += now;
+		g_feed.skip_in = drop - now;
+		log_event("step-drop");
+	}
+	g_feed.depth_s = device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio;
+	refill();
 }
 
 } // namespace
@@ -603,6 +672,12 @@ extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 	}
 	for (int i = 0; i < n; i++)
 	{
+		if (g_feed.skip_in)
+		{
+			g_feed.skip_in--;
+			g_feed.discarded++;
+			continue;
+		}
 		if (g_feed.count >= FEED_FIFO_FRAMES)
 		{
 			g_feed.tail = (g_feed.tail + 1) % FEED_FIFO_FRAMES;
@@ -714,12 +789,7 @@ extern "C" void PsyX_SPUFeed_SetNominalRate(double rate)
 	if (!g_feed.mx || rate <= 0.0) return;
 	SDL_LockMutex(g_feed.mx);
 	if (rate != g_feed.nominal)
-	{
-		g_feed.nominal = rate;
-		g_feed.rate = rate;
-		g_feed.integ = 0.0;
-		reset_window();
-	}
+		step_nominal(rate);
 	SDL_UnlockMutex(g_feed.mx);
 }
 
@@ -736,7 +806,7 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->pulls = g_feed.pulls;
 	out->underruns = g_feed.underruns;
 	out->primes = g_feed.primes;
-	out->target = FEED_TARGET;
+	out->target = g_feed.target;
 	out->depth_min = g_feed.depth_min == (1 << 30) ? -1 : g_feed.depth_min;
 	uint64_t total = 0;
 	for (int i = 0; i < 64; i++) total += g_feed.depth_hist[i];
@@ -761,6 +831,7 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->fifo = g_feed.count;
 	out->data_out = g_feed.data_out;
 	out->silence_out = g_feed.silence_out;
+	out->out_hash = g_feed.out_hash;
 	pitch_stats(out);
 	for (int i = 0; i < PSYX_SPUFEED_PHASES; i++)
 	{
