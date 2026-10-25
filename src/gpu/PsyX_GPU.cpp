@@ -169,15 +169,51 @@ void LineSwapSourceVerts(VERTTYPE*& p0, VERTTYPE*& p1, unsigned char*& c0, unsig
 	}
 }
 
+// Builds the quad covering the pixels the GPU draws for a line. The GPU steps
+// k = max(|dx|, |dy|) times along the major axis and draws k + 1 pixels, both
+// endpoints included, each at the minor coordinate rounded from the exact
+// line. The quad is the parallelogram through the two endpoint pixel centres,
+// extended half a pixel past each end along the major axis and half a pixel
+// to each side along the minor axis: a pixel centre falls inside it exactly
+// when the GPU draws that pixel, except on its edge, where the GPU's rounding
+// picks a side. Vertices 0 and 3 are p0's end, 1 and 2 p1's.
 void MakeLineArray(GrVertex* vertex, VERTTYPE* p0, VERTTYPE* p1, ushort gteidx)
 {
-	const VERTTYPE dx = p1[0] - p0[0];
-	const VERTTYPE dy = p1[1] - p0[1];
-
 	float ofsX, ofsY;
 	DrawEnvOffset(ofsX, ofsY);
 
 	memset(vertex, 0, sizeof(GrVertex) * 4);
+
+#if USE_PGXP
+	const float x0 = p0[0] + ofsX + 0.5f, y0 = p0[1] + ofsY + 0.5f;
+	const float x1 = p1[0] + ofsX + 0.5f, y1 = p1[1] + ofsY + 0.5f;
+	const float dx = x1 - x0, dy = y1 - y0;
+	const bool xmajor = fabsf(dx) >= fabsf(dy);
+	const float major = fmaxf(fabsf(xmajor ? dx : dy), 1.0f);
+
+	// half-pixel extension past each end, along the line
+	const float ex = 0.5f * (xmajor ? (dx < 0.0f ? -1.0f : 1.0f) : dx / major);
+	const float ey = 0.5f * (xmajor ? dy / major : (dy < 0.0f ? -1.0f : 1.0f));
+	// half-pixel offset to each side along the minor axis
+	const float sx = xmajor ? 0.0f : 0.5f, sy = xmajor ? 0.5f : 0.0f;
+
+	vertex[0].x = x0 - ex - sx;
+	vertex[0].y = y0 - ey - sy;
+
+	vertex[1].x = x1 + ex - sx;
+	vertex[1].y = y1 + ey - sy;
+
+	vertex[2].x = x1 + ex + sx;
+	vertex[2].y = y1 + ey + sy;
+
+	vertex[3].x = x0 - ex + sx;
+	vertex[3].y = y0 - ey + sy;
+#else
+	// Integer vertices cannot carry the fractional slope offsets: an axis-
+	// aligned quad from p0 to p1, one pixel thick, exact for horizontal and
+	// vertical lines.
+	const VERTTYPE dx = p1[0] - p0[0];
+	const VERTTYPE dy = p1[1] - p0[1];
 
 	if (dx > abs((short)dy)) 
 	{ // horizontal
@@ -207,6 +243,7 @@ void MakeLineArray(GrVertex* vertex, VERTTYPE* p0, VERTTYPE* p1, ushort gteidx)
 		vertex[3].x = vertex[0].x + 1;
 		vertex[3].y = vertex[0].y;
 	} // TODO diagonal line alignment
+#endif
 
 #if USE_PGXP
 	vertex[0].scr_h = vertex[1].scr_h = vertex[2].scr_h = vertex[3].scr_h = 0.0f;
