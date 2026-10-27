@@ -614,33 +614,54 @@ void step_nominal(double rate)
 
 } // namespace
 
-extern "C" int PsyX_SPUFeed_Open(void)
+extern "C" void PsyX_SPUFeed_Prepare(void)
 {
 	if (!g_feed.mx) g_feed.mx = SDL_CreateMutex();
 	if (!g_feed.fifo) g_feed.fifo = (int16_t*)calloc(FEED_FIFO_FRAMES * 2, sizeof(int16_t));
-	if (g_feed.open || g_feed.sim) return 1;
-	alGenSources(1, &g_feed.source);
-	alGenBuffers(FEED_BUFFERS, g_feed.buffers);
-	if (alGetError() != AL_NO_ERROR) return 0;
-	alSourcei(g_feed.source, AL_SOURCE_RELATIVE, AL_TRUE);
-	if (alIsExtensionPresent("AL_SOFT_direct_channels"))
-		alSourcei(g_feed.source, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
-	alSourcef(g_feed.source, AL_GAIN, 1.0f);
-	g_feed.open = 1;
-	return 1;
+}
+
+extern "C" int PsyX_SPUFeed_Open(void)
+{
+	PsyX_SPUFeed_Prepare();
+	/* The open flag is set under the mutex every consumer takes before it
+	 * reads it, so a thread that opens the device publishes the source to
+	 * the producer and the host loop. */
+	SDL_LockMutex(g_feed.mx);
+	int ok = 1;
+	if (!g_feed.open && !g_feed.sim)
+	{
+		alGenSources(1, &g_feed.source);
+		alGenBuffers(FEED_BUFFERS, g_feed.buffers);
+		ok = alGetError() == AL_NO_ERROR;
+		if (ok)
+		{
+			alSourcei(g_feed.source, AL_SOURCE_RELATIVE, AL_TRUE);
+			if (alIsExtensionPresent("AL_SOFT_direct_channels"))
+				alSourcei(g_feed.source, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
+			alSourcef(g_feed.source, AL_GAIN, 1.0f);
+			g_feed.open = 1;
+		}
+	}
+	SDL_UnlockMutex(g_feed.mx);
+	return ok;
 }
 
 extern "C" void PsyX_SPUFeed_Close(void)
 {
-	if (!g_feed.open) return;
-	alSourceStop(g_feed.source);
-	alSourcei(g_feed.source, AL_BUFFER, 0);
-	alDeleteSources(1, &g_feed.source);
-	alDeleteBuffers(FEED_BUFFERS, g_feed.buffers);
-	memset(g_feed.buf_busy, 0, sizeof(g_feed.buf_busy));
-	g_feed.queue_n = 0;
-	g_feed.open = 0;
-	g_feed.playing = 0;
+	if (!g_feed.mx) return;
+	SDL_LockMutex(g_feed.mx);
+	if (g_feed.open)
+	{
+		alSourceStop(g_feed.source);
+		alSourcei(g_feed.source, AL_BUFFER, 0);
+		alDeleteSources(1, &g_feed.source);
+		alDeleteBuffers(FEED_BUFFERS, g_feed.buffers);
+		memset(g_feed.buf_busy, 0, sizeof(g_feed.buf_busy));
+		g_feed.queue_n = 0;
+		g_feed.open = 0;
+		g_feed.playing = 0;
+	}
+	SDL_UnlockMutex(g_feed.mx);
 }
 
 extern "C" void PsyX_SPUFeed_Simulate(double drift, unsigned int seed, double start_stall)

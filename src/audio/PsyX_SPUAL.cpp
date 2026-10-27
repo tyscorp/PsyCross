@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <stdint.h>
+#include <atomic>
 #include <AL/al.h>
 #include <AL/alc.h>
 #include <AL/alext.h>
@@ -1256,8 +1258,10 @@ extern "C" void PsyX_SPUAL_CDInputStats(unsigned long long* consumed, unsigned l
 
 // ─── Mixer ─────────────────────────────────────────────────────────
 
-ALCdevice*	g_ALCdevice = NULL;
-ALCcontext* g_ALCcontext = NULL;
+/* The output device and its context: NULL until the opener publishes them
+ * (release order), NULL again after shutdown. */
+static std::atomic<ALCdevice*>  g_ALCdevice{ NULL };
+static std::atomic<ALCcontext*> g_ALCcontext{ NULL };
 int			g_SPUMuted = 0;
 
 static int s_speculating = 0;           // frames go to the speculation buffer
@@ -1872,6 +1876,197 @@ extern "C" void PsyX_SPUAL_FeatureStats(unsigned long long* reverb_cycles, unsig
 
 // ─── Device and lifetime ───────────────────────────────────────────
 
+/* The OpenAL device opens on a host thread. alcOpenDevice waits on the
+ * audio server's replies (the PulseAudio backend blocks until its server
+ * answers or its connect times out, about 30 s for a server that accepts
+ * and never replies), and SpuInit runs on the game's thread, so an inline
+ * open stalls the guest. Each attempt carries a generation: the opener
+ * publishes its device only while s_alGen still holds the generation it
+ * started under, deciding under s_alMx, and closes what it opened
+ * otherwise. The device feed is the device's only consumer and reaches the
+ * OpenAL state only through its open flag, which PsyX_SPUFeed_Open sets
+ * under the feed's mutex after the context is current: a consumer either
+ * skips output or sees a complete device. */
+enum
+{
+	SPUAL_DEV_IDLE = 0,     // no open started, or shut down
+	SPUAL_DEV_OPENING,      // the opener thread is running
+	SPUAL_DEV_READY,        // device and context published
+	SPUAL_DEV_FAILED        // the open failed; output stays off
+};
+
+static SDL_Mutex*  s_alMx = NULL;
+static SDL_Thread* s_alThread = NULL;
+static int         s_alGen = 0;      // generation of the current attempt, under s_alMx
+static std::atomic<int> s_alState{ SPUAL_DEV_IDLE };
+
+/** @brief Create the mutex that orders open attempts against shutdown, once. */
+static void SPUAL_DeviceMutexInit(void)
+{
+	static SDL_InitState once;
+	if (SDL_ShouldInit(&once))
+	{
+		s_alMx = SDL_CreateMutex();
+		SDL_SetInitialized(&once, true);
+	}
+}
+
+/** @brief Enumerate the output devices and open the default one with a 44.1 kHz context, without making it current.
+ * @param out_ctx Receives the context, or NULL on failure.
+ * @param why Receives a failure description, or NULL on success.
+ * @return The device, or NULL on failure (nothing left open). */
+static ALCdevice* SPUAL_OpenDefault(ALCcontext** out_ctx, const char** why)
+{
+	*out_ctx = NULL;
+	*why = NULL;
+	int numDevices = 0;
+	const char* devStrptr = alcGetString(NULL, ALC_DEVICE_SPECIFIER);
+	while (devStrptr && *devStrptr)
+	{
+		eprintinfo("found sound device: %s\n", devStrptr);
+		devStrptr += strlen(devStrptr) + 1;
+		numDevices++;
+	}
+	if (numDevices == 0)
+	{
+		*why = "no sound device";
+		return NULL;
+	}
+
+	ALCdevice* dev = alcOpenDevice(NULL);
+	if (!dev)
+	{
+		*why = getALCErrorString(alcGetError(NULL));
+		return NULL;
+	}
+
+	static int al_context_params[] = { ALC_FREQUENCY, 44100, 0 };
+	ALCcontext* ctx = alcCreateContext(dev, al_context_params);
+	const int alErr = alcGetError(dev);
+	if (alErr != AL_NO_ERROR || !ctx)
+	{
+		*why = getALCErrorString(alErr);
+		if (ctx) alcDestroyContext(ctx);
+		alcCloseDevice(dev);
+		return NULL;
+	}
+	*out_ctx = ctx;
+	return dev;
+}
+
+/** @brief Opener thread: open the device, then under s_alMx make it current, open the device feed and publish it, or close it again when shutdown advanced the generation meanwhile.
+ *
+ * Logs one line with the open's duration and result.
+ * @param arg The attempt's generation, cast to a pointer.
+ * @return 0. */
+static int SDLCALL SPUAL_DeviceOpenThread(void* arg)
+{
+	const int gen = (int)(intptr_t)arg;
+	const Uint64 t0 = SDL_GetTicksNS();
+	ALCcontext* ctx = NULL;
+	const char* why = NULL;
+	ALCdevice* dev = SPUAL_OpenDefault(&ctx, &why);
+	const double ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
+
+	SDL_LockMutex(s_alMx);
+	if (gen != s_alGen)
+	{
+		if (dev)
+		{
+			alcDestroyContext(ctx);
+			alcCloseDevice(dev);
+		}
+		eprintinfo("audio device open: abandoned after %.1f ms (shut down while opening)\n", ms);
+		SDL_UnlockMutex(s_alMx);
+		return 0;
+	}
+	if (dev && alcMakeContextCurrent(ctx) == ALC_FALSE)
+	{
+		why = getALCErrorString(alcGetError(dev));
+		alcDestroyContext(ctx);
+		alcCloseDevice(dev);
+		dev = NULL;
+	}
+	if (!dev)
+	{
+		s_alState.store(SPUAL_DEV_FAILED, std::memory_order_release);
+		eprinterr("audio device open: FAILED after %.1f ms: %s\n", ms, why);
+		SDL_UnlockMutex(s_alMx);
+		return 0;
+	}
+	alListenerf(AL_GAIN, 1.0f);
+	alDistanceModel(AL_NONE);
+	const int fed = PsyX_SPUFeed_Open();
+	g_ALCdevice.store(dev, std::memory_order_release);
+	g_ALCcontext.store(ctx, std::memory_order_release);
+	s_alState.store(SPUAL_DEV_READY, std::memory_order_release);
+	const char* name = alcGetString(dev, ALC_DEVICE_SPECIFIER);
+	eprintinfo("audio device open: ok after %.1f ms: %s (feed source %s)\n", ms,
+	           name ? name : "?", fed ? "open" : "FAILED");
+	SDL_UnlockMutex(s_alMx);
+	return 0;
+}
+
+/** @brief Start opening the OpenAL output device on a host thread unless an open is running, done or failed; returns at once.
+ *
+ * Output starts when the open completes; until then, and for good when it
+ * fails, the SPU renders and the device feed discards its frames. */
+extern "C" void PsyX_SPUAL_OpenDeviceAsync(void)
+{
+	SPUAL_DeviceMutexInit();
+	PsyX_SPUFeed_Prepare();
+	SDL_LockMutex(s_alMx);
+	if (s_alState.load(std::memory_order_acquire) == SPUAL_DEV_IDLE)
+	{
+		s_alState.store(SPUAL_DEV_OPENING, std::memory_order_release);
+		SDL_Thread* t = SDL_CreateThread(SPUAL_DeviceOpenThread, "psyx-al-open",
+		                                 (void*)(intptr_t)s_alGen);
+		if (t)
+			s_alThread = t;
+		else
+		{
+			s_alState.store(SPUAL_DEV_FAILED, std::memory_order_release);
+			eprinterr("audio device open: FAILED: thread: %s\n", SDL_GetError());
+		}
+	}
+	SDL_UnlockMutex(s_alMx);
+}
+
+/** @brief Close the output device, or abandon an open still in flight.
+ *
+ * Advances the generation under s_alMx. A finished opener is joined and
+ * its device, context and feed source are released here; an opener still
+ * inside alcOpenDevice is detached and closes its own device when the call
+ * returns, since joining it would wait on the audio server. */
+static void SPUAL_DeviceClose(void)
+{
+	if (!s_alMx)
+		return;
+	SDL_LockMutex(s_alMx);
+	s_alGen++;
+	SDL_Thread* t = s_alThread;
+	s_alThread = NULL;
+	const int state = s_alState.load(std::memory_order_acquire);
+	if (t)
+	{
+		if (state == SPUAL_DEV_OPENING)
+			SDL_DetachThread(t);
+		else
+			SDL_WaitThread(t, NULL);  // past its last s_alMx section: returns at once
+	}
+	if (state == SPUAL_DEV_READY)
+	{
+		PsyX_SPUFeed_Close();
+		ALCcontext* ctx = g_ALCcontext.exchange(NULL, std::memory_order_acq_rel);
+		ALCdevice* dev = g_ALCdevice.exchange(NULL, std::memory_order_acq_rel);
+		alcMakeContextCurrent(NULL);
+		alcDestroyContext(ctx);
+		alcCloseDevice(dev);
+	}
+	s_alState.store(SPUAL_DEV_IDLE, std::memory_order_release);
+	SDL_UnlockMutex(s_alMx);
+}
+
 int PsyX_SPUAL_InitSound()
 {
 	if (!g_SpuMutex)
@@ -1889,66 +2084,22 @@ int PsyX_SPUAL_InitSound()
 	}
 	g_spuInit = 1;
 
-	if (g_ALCdevice)
-		return 1;
-
 	PsyX_XA_Init();
 
 	/* The SPU runs without a device: the render advances the guest-visible
 	 * state and serves the capture ring either way. The device carries the
-	 * render through one streaming source (PsyX_SPUFeed) and the host's own
-	 * sources (music override, mod sounds) beside it. */
-	int numDevices = 0;
-	const char* devStrptr = alcGetString(NULL, ALC_DEVICE_SPECIFIER);
-	while (devStrptr && *devStrptr)
-	{
-		eprintinfo("found sound device: %s\n", devStrptr);
-		devStrptr += strlen(devStrptr) + 1;
-		numDevices++;
-	}
-	if (numDevices == 0)
-		return 0;
-
-	g_ALCdevice = alcOpenDevice(NULL);
-	if (!g_ALCdevice)
-	{
-		eprinterr("alcOpenDevice: NULL DEVICE error: %s\n", getALCErrorString(alcGetError(NULL)));
-		return 0;
-	}
-
-	static int al_context_params[] = { ALC_FREQUENCY, 44100, 0 };
-	g_ALCcontext = alcCreateContext(g_ALCdevice, al_context_params);
-	int alErr = alcGetError(g_ALCdevice);
-	if (alErr != AL_NO_ERROR || !g_ALCcontext)
-	{
-		eprinterr("alcCreateContext error: %s\n", getALCErrorString(alErr));
-		return 0;
-	}
-	alcMakeContextCurrent(g_ALCcontext);
-	alErr = alcGetError(g_ALCdevice);
-	if (alErr != AL_NO_ERROR)
-	{
-		eprinterr("alcMakeContextCurrent error: %s\n", getALCErrorString(alErr));
-		return 0;
-	}
-	alListenerf(AL_GAIN, 1.0f);
-	alDistanceModel(AL_NONE);
-
-	PsyX_SPUFeed_Open();
+	 * render through one streaming source (PsyX_SPUFeed); the host's own
+	 * voices (music override, mod sounds) mix into the render. The open
+	 * normally started at PsyX_Initialise; this call starts it for a host
+	 * that did not, or after SpuQuit, and never waits on it. */
+	PsyX_SPUAL_OpenDeviceAsync();
 	return 1;
 }
 
 void PsyX_SPUAL_ShutdownSound()
 {
 	g_spuInit = 0;
-	PsyX_SPUFeed_Close();
-	if (!g_ALCcontext)
-		return;
-	alcMakeContextCurrent(NULL);
-	alcDestroyContext(g_ALCcontext);
-	alcCloseDevice(g_ALCdevice);
-	g_ALCcontext = NULL;
-	g_ALCdevice = NULL;
+	SPUAL_DeviceClose();
 }
 
 //--------------------------------------------------------------------------------

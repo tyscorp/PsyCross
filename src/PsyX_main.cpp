@@ -698,6 +698,11 @@ int PsyX_Initialise(char* appName, int width, int height, int fullscreen, int st
 	}
 	g_psyx_core_up = 1;
 
+	/* The audio device opens on a host thread from here on: the open waits
+	 * on the audio server, and SpuInit, on the game's thread, never waits
+	 * for it. */
+	PsyX_SPUAL_OpenDeviceAsync();
+
 	if (g_psyx_null_gpu)
 	{
 		/* Library-only mode: no window, no GL, no PSX GPU state. The CPU-side

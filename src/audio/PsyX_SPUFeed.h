@@ -55,8 +55,14 @@ typedef struct PsyX_SPUFeed_Stats {
 	char phase_name[PSYX_SPUFEED_PHASES][16];
 } PsyX_SPUFeed_Stats;
 
+/* Create the feed's mutex and FIFO. A host that opens the device on another
+ * thread calls this first, on the thread that also drives the feed, so the
+ * two threads never create them concurrently. */
+void PsyX_SPUFeed_Prepare(void);
+
 /* Create the streaming source on the current OpenAL context; returns 1 on
- * success. Without it (and without a simulation) pushes are discarded. */
+ * success. Without it (and without a simulation) pushes are discarded. May
+ * run on any thread: the source is published under the feed's mutex. */
 int  PsyX_SPUFeed_Open(void);
 void PsyX_SPUFeed_Close(void);
 

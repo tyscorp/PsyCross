@@ -13,6 +13,8 @@ extern "C" {
 
 extern int PsyX_SPUAL_InitSound();
 extern void PsyX_SPUAL_ShutdownSound();
+/* Start opening the output device on a host thread; returns at once. */
+extern void PsyX_SPUAL_OpenDeviceAsync(void);
 
 // Private
 extern int PsyX_SPUAL_Alloc(int size);
