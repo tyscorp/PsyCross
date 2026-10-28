@@ -1574,19 +1574,21 @@ static void GR_UpdateStpUniforms()
 #define GPU_DISCARD\
 	"		if (color_16 == 0.0) { discard; }\n"
 
-#define GPU_DECODE_RG\
-	"		fragColor = fract(floor(color_16 / vec4(1.0, 32.0, 1024.0, 32768.0)) / 32.0);\n"
-
 #define GPU_PACK_RG_FUNC\
 	"	const float c_PackRange = 255.001;\n"\
 	"	float packRG(vec2 rg) { return (rg.y * 256.0 + rg.x) * c_PackRange;}\n"
 
+// Splits a 15-bit texel into its 5-bit channels and the STP bit. Each channel
+// v is widened to 8 bits by bit replication, (v << 3) | (v >> 2), so 31 is
+// full scale as on the video DAC; GR_CopyRGBAFramebufferToVRAM narrows the
+// framebuffer back with >> 3, which returns v. STP-set texels get alpha 0.5,
+// others 1.0, and the zero texel 0.0.
 #define GPU_DECODE_RG_FUNC\
 	" vec4 decodeRG(float rg) {\n"\
-	" 	vec4 value = fract(floor(rg / vec4(1.0, 32.0, 1024.0, 32768.0)) / 32.0);\n"\
-	" 	return vec4(value.xyz, rg == 0.0 ? rg : (1.0 - value.w * 16.0));\n"\
+	" 	vec4 v5 = mod(floor(rg / vec4(1.0, 32.0, 1024.0, 32768.0)), 32.0);\n"\
+	" 	vec3 c = (v5.xyz * 8.0 + floor(v5.xyz / 4.0)) / 255.0;\n"\
+	" 	return vec4(c, rg == 0.0 ? rg : (1.0 - v5.w * 0.5));\n"\
 	" }\n"
-	//"	vec4 decodeRG(float rg) { return fract(floor(rg / vec4(1.0, 32.0, 1024.0, 32768.0)) / 32.0); }\n"
 
 #if defined(RENDERER_OGL) || (OGLES_VERSION == 3)
 
@@ -1685,6 +1687,10 @@ static void GR_UpdateStpUniforms()
 #define GTE_PERSPECTIVE_CORRECTION \
 		"	gl_Position = Projection * vec4(a_position.xy, 0.0, 1.0);\n"
 
+// a_texcoord.z is 2 on a textured vertex and 1 on an untextured one. A
+// textured primitive modulates the texel by colour / 128, as the PSX GPU does
+// ((texel * colour) >> 7), so colour 128 leaves the texel unchanged; an
+// untextured primitive draws its colour as is.
 #define GTE_VERTEX_SHADER \
 	"	attribute vec4 a_position;\n"\
 	"	attribute vec4 a_texcoord; // uv, color multiplier, dither\n"\
@@ -1698,7 +1704,7 @@ static void GR_UpdateStpUniforms()
 	"		v_texcoord = a_texcoord;\n"\
 	"		v_texcoord.xy += a_extra.xy * 0.5;\n"\
 	"		v_color = a_color;\n"\
-	"		v_color.xyz *= a_texcoord.z;\n"\
+	"		v_color.xyz *= a_texcoord.z > 1.5 ? 255.0 / 128.0 : 1.0;\n"\
 	"		v_page_clut.x = fract(a_position.z / 16.0) * 1024.0;\n"\
 	"		v_page_clut.y = floor(a_position.z / 16.0) * 256.0;\n"\
 	"		v_page_clut.z = fract(a_position.w / 64.0);\n"\
@@ -1803,9 +1809,8 @@ const char* gte_shader_32_rgba =
 	"	}\n"
 	"#endif\n";
 
-// An untextured primitive draws its vertex colour unscaled. Sampling the white
-// texture through a VRAM shader would decode it as a 5-bit texel, 31/32 per
-// channel. The constant alpha 0.5 and stp 1 are what an STP-set white texel
+// An untextured primitive draws its vertex colour unscaled, with no VRAM
+// fetch. The constant alpha 0.5 and stp 1 are what an STP-set white texel
 // decodes to, so each blend mode keeps its weights.
 const char* gte_shader_untextured =
 	"varying vec4 v_texcoord;\n"
