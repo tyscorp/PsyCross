@@ -109,6 +109,10 @@ struct XAState {
      * of a sector, frames dropped as already passed, frames the input
      * refused, decode restarts. */
     unsigned long long n_sectors = 0, n_silence = 0, n_late = 0, n_refused = 0, n_reseek = 0;
+    /* Pumps whose head lay past the image's last sector, and the highest
+     * LBA read. */
+    unsigned long long n_image_end = 0;
+    int      max_read_lba = -1;
 } g_xa;
 
 inline int16_t clamp16(int32_t v) {
@@ -445,6 +449,15 @@ extern "C" void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba
     if (!g_xa.initialized || !g_xa.active) return;
     if (!PsyX_IsCDImageInit()) return;
 
+    /* A head past the image's last sector is in the lead-out, where no
+     * sector exists: the read ends at the image's end. */
+    const long long image_sectors = (long long)(g_imageFile.size / kSectorSize);
+    if (image_sectors > 0 && end_lba > image_sectors)
+    {
+        g_xa.n_image_end++;
+        end_lba = (int)image_sectors;
+    }
+
     if (g_xa.out_valid && g_xa.out_end_f - (head_f + PsyX_SPUAL_CDInputPending()) > kRewindFrames)
     {
         /* The render position moved back past the pushed audio: a rewind. */
@@ -471,6 +484,7 @@ extern "C" void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba
             break;
         if (vfread(sector, 1, kSectorSize, &g_imageFile) != (size_t)kSectorSize)
             break;
+        if (g_xa.playhead > g_xa.max_read_lba) g_xa.max_read_lba = g_xa.playhead;
         /* AudioSector layout: 12 sync + 3 addr + 1 mode + 2336 data. */
         const uint8_t* user = sector + 16;
         uint8_t sub_file = user[0];
@@ -522,6 +536,13 @@ extern "C" void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba
     /* Restore cursor. */
     vfseek(&g_imageFile, saved_pos, SEEK_SET);
     PsyX_CDFS_SetReadSource(saved_source);
+}
+
+extern "C" void PsyX_XA_EndStats(unsigned long long* image_end_pumps, int* max_read_lba, int* image_sectors)
+{
+    if (image_end_pumps) *image_end_pumps = g_xa.n_image_end;
+    if (max_read_lba) *max_read_lba = g_xa.max_read_lba;
+    if (image_sectors) *image_sectors = (int)(g_imageFile.size / kSectorSize);
 }
 
 extern "C" void PsyX_XA_Stats(unsigned long long* sectors, unsigned long long* silence,

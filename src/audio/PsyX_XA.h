@@ -27,7 +27,8 @@ int  PsyX_XA_IsActive(void);
  * the head's position at the render's current output sample in units of
  * 1/frames_per_lba LBA (output frames at the drive's rate: 294 per LBA at
  * double speed). A head far past the decoder, or a render position moved
- * back behind the pushed audio, restarts the decode near the head. */
+ * back behind the pushed audio, restarts the decode near the head. A head
+ * past the image's last sector reads up to that sector and no further. */
 void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba);
 
 /* Engagement counters: sectors decoded, silence frames placed ahead of a
@@ -36,6 +37,12 @@ void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba);
 void PsyX_XA_Stats(unsigned long long* sectors, unsigned long long* silence,
                    unsigned long long* late, unsigned long long* refused,
                    unsigned long long* reseeks);
+
+/* Image-end counters: pumps whose head lay past the image's last sector
+ * (the reads stopped at the image's end), the highest LBA the decoder has
+ * read (-1 before the first), and the image's sector count (0 for an image
+ * of unknown size). Any pointer may be NULL. */
+void PsyX_XA_EndStats(unsigned long long* image_end_pumps, int* max_read_lba, int* image_sectors);
 
 /* Current playhead (absolute LBA, in sectors). 0 if inactive. */
 int  PsyX_XA_GetCurrentSector(void);
