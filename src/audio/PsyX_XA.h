@@ -21,11 +21,18 @@ int  PsyX_XA_IsActive(void);
 
 /* Drive the decoder: reads up to maxSectors from the disc image,
  * decodes XA audio sectors, queues PCM into the OpenAL source.
- * Safe to call every frame from CdSync. */
+ * Safe to call every frame from CdSync. A playhead at the image's end
+ * reads no further. */
 void PsyX_XA_Pump(int maxSectors);
 
 /* Current playhead (absolute LBA, in sectors). 0 if inactive. */
 int  PsyX_XA_GetCurrentSector(void);
+
+/* Image-end counters: pumps that found the playhead at the image's end
+ * (the stream read no further), the highest LBA the decoder has read (-1
+ * before the first), and the image's sector count (0 for an image of
+ * unknown size). Any pointer may be NULL. */
+void PsyX_XA_EndStats(unsigned long long* image_end_pumps, int* max_read_lba, int* image_sectors);
 
 /* Linear gain 0.0 .. 1.0 (or higher; OpenAL clamps). Ignored while a
  * forced gain is active. */

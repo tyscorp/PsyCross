@@ -46,25 +46,30 @@ size_t vfread(void* _Buffer, size_t _ElementSize, size_t _ElementCount, VFILE* _
 		return fread(_Buffer, _ElementSize, _ElementCount, _Stream->fp);
 
 	size_t num_to_read = _ElementSize * _ElementCount;
+	size_t at = (size_t)(_Stream->curPtr - _Stream->basePtr);
 
-	if (g_memWaitCb)
-	{
-		size_t at = (size_t)(_Stream->curPtr - _Stream->basePtr);
+	// a cursor at or past the end of the image reads nothing; a read that
+	// crosses the end is clamped to it
+	if (_Stream->curPtr < _Stream->basePtr || at >= _Stream->size)
+		num_to_read = 0;
+	else if (num_to_read > _Stream->size - at)
+		num_to_read = _Stream->size - at;
+
+	if (g_memWaitCb && num_to_read)
 		g_memWaitCb(at, at + num_to_read);
-	}
-
-	if ((_Stream->curPtr + num_to_read) - _Stream->basePtr > _Stream->size)
-	{
-		// subtract difference
-		num_to_read -= ((_Stream->curPtr + num_to_read) - (_Stream->basePtr + _Stream->size));
-	}
 
 	memcpy(_Buffer, _Stream->curPtr, num_to_read);
+
+	// the part of the buffer past the end of the image is zeroed, so a
+	// caller that ignores the count reads zeros rather than stale bytes
+	if (num_to_read < _ElementSize * _ElementCount)
+		memset((unsigned char*)_Buffer + num_to_read, 0, _ElementSize * _ElementCount - num_to_read);
 
 	// don't forget to advance
 	_Stream->curPtr += num_to_read;
 
-	return _ElementCount;
+	// the count of whole elements read, as fread returns
+	return _ElementSize ? num_to_read / _ElementSize : 0;
 }
 
 int vfseek(VFILE* _Stream, int  _Offset, int   _Origin)

@@ -58,6 +58,10 @@ struct XAState {
     bool     buf_in_use[kRingBuffers] = {};
 
     int      playhead    = 0;     /* absolute LBA */
+    /* Pumps that found the playhead at the image's end, and the highest
+     * LBA read. */
+    unsigned long long n_image_end = 0;
+    int      max_read_lba = -1;
     int      filter_file = -1;
     int      filter_chan = -1;
 
@@ -427,6 +431,13 @@ extern "C" void PsyX_XA_Stop(void)
     for (int i = 0; i < kRingBuffers; ++i) g_xa.buf_in_use[i] = false;
 }
 
+extern "C" void PsyX_XA_EndStats(unsigned long long* image_end_pumps, int* max_read_lba, int* image_sectors)
+{
+    if (image_end_pumps) *image_end_pumps = g_xa.n_image_end;
+    if (max_read_lba) *max_read_lba = g_xa.max_read_lba;
+    if (image_sectors) *image_sectors = (int)(g_imageFile.size / kSectorSize);
+}
+
 extern "C" int PsyX_XA_IsActive(void) { return g_xa.active ? 1 : 0; }
 extern "C" int PsyX_XA_GetCurrentSector(void) { return g_xa.active ? g_xa.playhead : 0; }
 
@@ -468,14 +479,25 @@ extern "C" void PsyX_XA_Pump(int maxSectors)
     int sample_rate = g_xa.sample_rate;
     int channels    = g_xa.channels;
 
+    /* A playhead at the image's last sector + 1 is in the lead-out, where
+     * no sector exists: the stream reads no further. An image of unknown
+     * size (file-backed, size 0) relies on vfread's short count. */
+    const long long image_sectors = (long long)(g_imageFile.size / kSectorSize);
+
     for (int n = 0; n < maxSectors; ++n) {
         int free_slot = find_free_buffer();
         if (free_slot < 0) break;     /* ring full — wait for next pump */
+
+        if (image_sectors > 0 && g_xa.playhead >= image_sectors) {
+            g_xa.n_image_end++;
+            break;
+        }
 
         if (vfseek(&g_imageFile, g_xa.playhead * kSectorSize, SEEK_SET) != 0)
             break;
         if (vfread(sector, 1, kSectorSize, &g_imageFile) != (size_t)kSectorSize)
             break;
+        if (g_xa.playhead > g_xa.max_read_lba) g_xa.max_read_lba = g_xa.playhead;
 
         /* AudioSector layout: 12 sync + 3 addr + 1 mode + 2336 data. */
         const uint8_t* user = sector + 16;
