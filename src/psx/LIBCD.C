@@ -193,6 +193,16 @@ extern "C" void PsyX_CD_QueueSnapshot(void* dst)
 	memcpy(p, &readMode, sizeof(int));
 }
 
+/* Reads the command queue holds that CdReadSync has not completed: an
+ * entry CdRead filled stays unprocessed until its last sector is read. */
+extern "C" int PsyX_CD_QueuePending(void)
+{
+	int n = 0;
+	for (int i = 0; i < COMMAND_QUEUE_SIZE; i++)
+		n += g_cdComQueue[i].processed == 0 && g_cdComQueue[i].count > 0;
+	return n;
+}
+
 extern "C" void PsyX_CD_QueueRestore(const void* src)
 {
 	const unsigned char* p = (const unsigned char*)src;
