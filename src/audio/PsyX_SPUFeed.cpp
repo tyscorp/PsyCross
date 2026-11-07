@@ -30,6 +30,9 @@
  * 5 ms of its clock (wall time for OpenAL, virtual time for the synthetic
  * device), under a quarter of one 1024-frame device period. */
 #define FEED_WAKE_NS       5000000LL
+/* Wakes per VBL rounded up (16.7 ms / 5 ms): the window over which the
+ * latency bound takes the depth's top. */
+#define FEED_TOP_WAKES     4
 /* Ratio controller. Every move of the ratio is a pitch change, so the ratio
  * follows the producer/device rate and leaves the depth alone while it stays
  * near the target; the depth is corrected only past a deadband.
@@ -134,6 +137,13 @@ struct Feed {
 	uint32_t  fade_pos = 0;             /* frames after the cut faded in so far */
 	int       refit = 0;     /* the rate fit restarted at a cut; its first slope also steps the ratio */
 	double    depth_s = 0.0; /* smoothed depth, output frames */
+	/* The depth near the top of the push sawtooth: the largest depth over
+	 * the consumer's wakes in the last VBL (FEED_TOP_WAKES), since the depth
+	 * peaks at a push and falls as the device consumes until the next. */
+	double    top_ring[4] = {};  /* depth at the last FEED_TOP_WAKES wakes, output frames */
+	uint32_t  top_i = 0;
+	double    depth_top = 0.0;   /* the largest of top_ring, output frames */
+	double    depth_top_s = 0.0; /* depth_top smoothed like depth_s; the latency bound reads it */
 	double    integ = 0.0;   /* integral trim */
 	int       rescue = 0;    /* the rescue trim is active: the sign of the depth error that set it */
 	uint64_t  ctl_consumed = 0;  /* consumed frames at the last controller update */
@@ -421,7 +431,8 @@ void drop_surplus(double surplus, const char* ev)
 {
 	drop_input((uint32_t)(surplus * g_feed.ratio));
 	log_event(ev);
-	g_feed.depth_s = queued_depth();
+	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
+	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 }
 
 /** @brief Add the current frames pushed and consumed to the rate fit and take its slope as the producer/device rate once the window spans FEED_RATE_MIN_SPAN.
@@ -519,9 +530,10 @@ double clampd(double v, double lim)
 	return v > lim ? lim : (v < -lim ? -lim : v);
 }
 
-/** @brief Set the resampling ratio: the rate estimate, trimmed by the smoothed depth's error past the deadband (and by the rescue trim far past it), approached at a limited slew.
- * @param depth Frames of data queued at the device plus the FIFO in output frames. */
-void update_ratio(double depth)
+/** @brief Set the resampling ratio: the rate estimate, trimmed by the smoothed depth's error past the deadband (and by the rescue trim far past it), approached at a limited slew; and smooth the top-of-sawtooth depth.
+ * @param depth Frames of data queued at the device plus the FIFO in output frames.
+ * @param top The depth with the FIFO at its largest count since the last wake, output frames. */
+void update_ratio(double depth, double top)
 {
 	const double dt = (double)(g_feed.consumed - g_feed.ctl_consumed);
 	g_feed.ctl_consumed = g_feed.consumed;
@@ -532,7 +544,11 @@ void update_ratio(double depth)
 		return;
 	}
 	if (dt > 0.0)
-		g_feed.depth_s += (1.0 - exp(-dt / FEED_DEPTH_TAU)) * (depth - g_feed.depth_s);
+	{
+		const double a = 1.0 - exp(-dt / FEED_DEPTH_TAU);
+		g_feed.depth_s += a * (depth - g_feed.depth_s);
+		g_feed.depth_top_s += a * (top - g_feed.depth_top_s);
+	}
 	const double e = g_feed.depth_s - g_feed.target;
 	const double mag = fabs(e) - g_feed.deadband;
 	const double e_db = mag > 0.0 ? copysign(mag, e) / g_feed.target : 0.0;
@@ -561,18 +577,23 @@ void restart_fit(void)
 	g_feed.refit = 1;
 }
 
-/** @brief Drop the depth over the target once the smoothed depth is more than one catch-up burst over it, and restart the rate fit and the depth trim.
+/** @brief Drop the depth over the target once the smoothed top-of-sawtooth depth is more than one catch-up burst over it, and restart the rate fit and the depth trim.
  *
- * Such a depth outlasts the controller's correction (the rescue trim drains
+ * The test and the cut read the depth's top over the last VBL of wakes
+ * (depth_top), near the depth right after a push, not the wake-grid
+ * sample, which sits about half a push lower on average. Such a depth outlasts the controller's correction (the rescue trim drains
  * at most 2% of the device's rate) and is the lag of a rate estimate still
  * weighted by a slower producer; the fit restarts so it measures only the
  * producer after the cut. A cut still owed by the next pushes defers the
  * test. */
 void bound_latency(void)
 {
-	if (!g_feed.playing || g_feed.skip_in || g_feed.depth_s <= g_feed.target + FEED_BURST)
+	if (!g_feed.playing || g_feed.skip_in || g_feed.depth_top_s <= g_feed.target + FEED_BURST)
 		return;
-	drop_surplus(queued_depth() - g_feed.target, "lag-drop");
+	const double surplus = queued_depth() - g_feed.target;
+	if (surplus <= 0.0)
+		return;
+	drop_surplus(surplus, "lag-drop");
 	g_feed.integ = 0.0;
 	g_feed.rescue = 0;
 	if (!g_feed.refit)
@@ -634,14 +655,20 @@ int queue_al(int n, int silence)
 void refill(void)
 {
 	int queued = device_queued();
-	update_ratio(queued_depth());
+	const double depth = queued_depth();
+	g_feed.top_ring[g_feed.top_i++ % FEED_TOP_WAKES] = depth;
+	g_feed.depth_top = depth;
+	for (int i = 0; i < FEED_TOP_WAKES; i++)
+		if (g_feed.top_ring[i] > g_feed.depth_top) g_feed.depth_top = g_feed.top_ring[i];
+	update_ratio(depth, g_feed.depth_top);
 	bound_latency();
 	if (!g_feed.playing && !g_feed.hold && queued + (double)g_feed.count / g_feed.ratio >= g_feed.target)
 	{
 		g_feed.playing = 1;
 		g_feed.primes++;
 		g_feed.ph[g_feed.phase].primes++;
-		g_feed.depth_s = g_feed.target;
+		g_feed.depth_s = g_feed.depth_top_s = g_feed.target;
+		memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 		g_feed.integ = 0.0;
 		log_event("prime");
 	}
@@ -775,7 +802,8 @@ void step_nominal(double rate)
 	const double surplus = queued_depth() - g_feed.target;
 	if (g_feed.playing && surplus > g_feed.deadband)
 		drop_surplus(surplus, "step-drop");
-	g_feed.depth_s = queued_depth();
+	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
+	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 	refill();
 }
 
