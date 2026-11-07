@@ -9,7 +9,10 @@
  * depth are measured from the frames the device has consumed (buffers
  * processed plus the playing buffer's offset), never from a wall clock.
  * Pitch therefore follows the producer: a producer running at half speed
- * plays half a pitch lower. A synthetic device (PsyX_SPUFeed_Simulate)
+ * plays half a pitch lower. A queued depth more than one catch-up burst
+ * over the target (a rate estimate lagging a producer that sped up) is
+ * cut out at once with a 256-frame crossfade, and the rate estimate
+ * restarts. A synthetic device (PsyX_SPUFeed_Simulate)
  * replaces OpenAL for measurement without one. */
 
 #ifdef __cplusplus
@@ -41,7 +44,7 @@ typedef struct PsyX_SPUFeed_Stats {
 	/* Accounting: pushed = taken + overflow + discarded + fifo (input
 	 * frames); consumed = data_out + silence_out (output frames). */
 	unsigned long long taken;       /* input frames the resampler consumed */
-	unsigned long long discarded;   /* frames dropped from the FIFO at a hold's release */
+	unsigned long long discarded;   /* frames dropped at a hold's release and at a cut */
 	unsigned int fifo;              /* frames in the FIFO now */
 	unsigned long long data_out;    /* output frames of data the device consumed */
 	unsigned long long silence_out; /* output frames of silence the device consumed */

@@ -18,6 +18,7 @@
  * depth target is that burst plus one device period plus one VBL's frames:
  * 3440 + 1024 + 737 = 5201, rounded to 5200 frames (118 ms). */
 #define FEED_RATE          44100
+#define FEED_BURST         3440           /* largest catch-up burst after a stall, frames */
 #define FEED_TARGET        5200
 #define FEED_PERIOD        1024           /* device period, frames */
 #define FEED_FIFO_FRAMES   (FEED_RATE * 2)
@@ -68,6 +69,9 @@
  * excess over 737 frames and the target by twice that, so the depth's low
  * edge keeps the push gap covered; at or above 1 both keep their values.
  * A depth the step leaves over the new target is dropped.
+ * Any depth more than one catch-up burst over the target is dropped
+ * (bound_latency). A drop cuts frames out at the resampler's read position
+ * and crossfades the cut (drop_input).
  *
  * Measured on the synthetic device below (drift 0, +-0.5% and +-2.4%) over
  * 150 s runs. */
@@ -85,6 +89,16 @@
 #define FEED_TRIM_RESCUE   0.02
 #define FEED_SLEW          0.001
 #define FEED_SLEW_RESCUE   0.05
+/* Latency bound: a smoothed depth more than one catch-up burst over the
+ * target is a lag the controller would drain only at its rescue trim (a
+ * rate estimate still weighted by a slow stretch the producer has left);
+ * the depth over the target is dropped from the oldest frames at once and
+ * the rate fit restarts, so the depth stays within target + deadband +
+ * one burst (the deadband covers the sawtooth above the smoothed depth and
+ * the smoothing's lag behind a growing depth).
+ * Cut: the frames after it fade in from the first dropped frames over
+ * FEED_FADE frames (a linear crossfade, 5.8 ms). */
+#define FEED_FADE          256
 /* Pitch instrument: the ratio at every pump while data plays, in cents
  * (1200 log2 ratio), binned at FEED_PITCH_RES cents over +-FEED_PITCH_SPAN. */
 #define FEED_PITCH_RES     0.05
@@ -107,7 +121,13 @@ struct Feed {
 	double    nominal = 1.0; /* the producer's nominal rate (the host's speed) */
 	int       target = FEED_TARGET;     /* depth target at the nominal rate, output frames */
 	int       deadband = FEED_DEADBAND; /* depth deadband at the nominal rate, output frames */
-	uint32_t  skip_in = 0;              /* pushed frames still to drop after a nominal-rate step */
+	uint32_t  skip_in = 0;              /* pushed frames still to drop after a cut */
+	/* Crossfade at a cut: the first dropped frames, faded out under the
+	 * first frames after the cut. */
+	int16_t   fade_src[FEED_FADE * 2] = {};
+	uint32_t  fade_n = 0;               /* dropped frames held for the fade */
+	uint32_t  fade_pos = 0;             /* frames after the cut faded in so far */
+	int       refit = 0;     /* the rate fit restarted at a cut; its first slope also steps the ratio */
 	double    depth_s = 0.0; /* smoothed depth, output frames */
 	double    integ = 0.0;   /* integral trim */
 	int       rescue = 0;    /* the rescue trim is active: the sign of the depth error that set it */
@@ -296,6 +316,97 @@ void reset_window(void)
 	g_feed.fit_span = 0.0;
 }
 
+/** @brief Frames of data queued at the device plus the FIFO in output frames, net of the pushed frames still to drop.
+ * @return The queued depth, output frames. */
+double queued_depth(void)
+{
+	return device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio;
+}
+
+/** @brief Fade one frame after a cut in from the held dropped frames while the fade lasts.
+ * @param f The frame (L, R), rewritten in place. */
+void fade_in(int16_t* f)
+{
+	if (g_feed.fade_pos >= g_feed.fade_n) return;
+	const double w = (double)(g_feed.fade_pos + 1) / (double)(g_feed.fade_n + 1);
+	for (int c = 0; c < 2; c++)
+		f[c] = (int16_t)lrint((1.0 - w) * g_feed.fade_src[g_feed.fade_pos * 2 + c] + w * f[c]);
+	g_feed.fade_pos++;
+}
+
+/** @brief Append one pushed frame to the FIFO: dropped while a cut still owes frames (the first ones held for the fade), faded in after a cut, and dropping the oldest frame when the FIFO is full.
+ * @param f The frame (L, R). */
+void fifo_append(const int16_t* f)
+{
+	if (g_feed.skip_in)
+	{
+		if (g_feed.fade_n < FEED_FADE)
+		{
+			g_feed.fade_src[g_feed.fade_n * 2 + 0] = f[0];
+			g_feed.fade_src[g_feed.fade_n * 2 + 1] = f[1];
+			g_feed.fade_n++;
+		}
+		g_feed.skip_in--;
+		g_feed.discarded++;
+		return;
+	}
+	if (g_feed.count >= FEED_FIFO_FRAMES)
+	{
+		g_feed.tail = (g_feed.tail + 1) % FEED_FIFO_FRAMES;
+		g_feed.count--;
+		g_feed.overflow++;
+		g_feed.ph[g_feed.phase].overflow++;
+		if (!g_feed.overflowing)
+		{
+			g_feed.overflowing = 1;
+			log_event("OVERFLOW");
+		}
+	}
+	int16_t* dst = g_feed.fifo + g_feed.head * 2;
+	dst[0] = f[0];
+	dst[1] = f[1];
+	fade_in(dst);
+	g_feed.head = (g_feed.head + 1) % FEED_FIFO_FRAMES;
+	g_feed.count++;
+}
+
+/** @brief Cut `n` input frames out of the stream at the resampler's read position: the FIFO's oldest frames, then the next pushed frames.
+ *
+ * The device's queue and the resampler's position are untouched, so the
+ * frames before the cut play out as queued. The first FEED_FADE dropped
+ * frames are held and the frames after the cut fade in from them (the
+ * waveform continues from the frame before the cut). Frames already in the
+ * FIFO fade at once; the rest fade as they are pushed. Owns no thread: the
+ * caller holds the feed's mutex.
+ * @param n Input frames to drop. */
+void drop_input(uint32_t n)
+{
+	const uint32_t now = n < g_feed.count ? n : g_feed.count;
+	g_feed.fade_n = g_feed.fade_pos = 0;
+	for (; g_feed.fade_n < now && g_feed.fade_n < FEED_FADE; g_feed.fade_n++)
+	{
+		const uint32_t k = (g_feed.tail + g_feed.fade_n) % FEED_FIFO_FRAMES;
+		g_feed.fade_src[g_feed.fade_n * 2 + 0] = g_feed.fifo[k * 2 + 0];
+		g_feed.fade_src[g_feed.fade_n * 2 + 1] = g_feed.fifo[k * 2 + 1];
+	}
+	g_feed.tail = (g_feed.tail + now) % FEED_FIFO_FRAMES;
+	g_feed.count -= now;
+	g_feed.discarded += now;
+	g_feed.skip_in = n - now;
+	for (uint32_t i = 0; !g_feed.skip_in && i < g_feed.count && g_feed.fade_pos < g_feed.fade_n; i++)
+		fade_in(g_feed.fifo + ((g_feed.tail + i) % FEED_FIFO_FRAMES) * 2);
+}
+
+/** @brief Drop the queued depth's `surplus` output frames through drop_input, log `ev`, and restart the smoothed depth from the depth left.
+ * @param surplus Output frames to drop, > 0.
+ * @param ev The timeline event. */
+void drop_surplus(double surplus, const char* ev)
+{
+	drop_input((uint32_t)(surplus * g_feed.ratio));
+	log_event(ev);
+	g_feed.depth_s = queued_depth();
+}
+
 /** @brief Add the current frames pushed and consumed to the rate fit and take its slope as the producer/device rate once the window spans FEED_RATE_MIN_SPAN.
  *
  * Consumed frames include the silence the device plays while no data is
@@ -303,7 +414,10 @@ void reset_window(void)
  * runs slower than it. A held producer pushes nothing the device plays, so
  * a hold keeps the window restarting instead of measuring. A sample is
  * added only when the device has consumed frames since the last one; its
- * weight is the device time since then. */
+ * weight is the device time since then. The first slope of a fit restarted
+ * at a cut (restart_fit) steps the ratio by new/old with the estimate, so
+ * the producer's rate after the cut is followed at once instead of at the
+ * slew. */
 void update_rate(void)
 {
 	if (g_feed.hold)
@@ -338,6 +452,11 @@ void update_rate(void)
 	double r = g_feed.fit_cxy / g_feed.fit_cxx;
 	if (r < 0.05) r = 0.05;
 	if (r > 8.0) r = 8.0;
+	if (g_feed.refit)
+	{
+		g_feed.ratio = fmin(fmax(g_feed.ratio * r / g_feed.rate, 0.05), 8.0);
+		g_feed.refit = 0;
+	}
 	g_feed.rate = r;
 }
 
@@ -415,6 +534,34 @@ void update_ratio(double depth)
 	if (g_feed.ratio > 8.0) g_feed.ratio = 8.0;
 }
 
+/** @brief Restart the rate fit after a cut so it measures only the producer after it, and step the ratio with the fit's first slope.
+ *
+ * A fit still collecting since an earlier cut already excludes what came
+ * before it and is kept. */
+void restart_fit(void)
+{
+	reset_window();
+	g_feed.refit = 1;
+}
+
+/** @brief Drop the depth over the target once the smoothed depth is more than one catch-up burst over it, and restart the rate fit and the depth trim.
+ *
+ * Such a depth outlasts the controller's correction (the rescue trim drains
+ * at most 2% of the device's rate) and is the lag of a rate estimate still
+ * weighted by a slower producer; the fit restarts so it measures only the
+ * producer after the cut. A cut still owed by the next pushes defers the
+ * test. */
+void bound_latency(void)
+{
+	if (!g_feed.playing || g_feed.skip_in || g_feed.depth_s <= g_feed.target + FEED_BURST)
+		return;
+	drop_surplus(queued_depth() - g_feed.target, "lag-drop");
+	g_feed.integ = 0.0;
+	g_feed.rescue = 0;
+	if (!g_feed.refit)
+		restart_fit();
+}
+
 /** @brief Fold `n` resampled frames of s_fill into the output hash (FNV-1a over the bytes). */
 void hash_frames(int n)
 {
@@ -452,7 +599,8 @@ int queue_al(int n, int silence)
 void refill(void)
 {
 	int queued = device_queued();
-	update_ratio(device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio);
+	update_ratio(queued_depth());
+	bound_latency();
 	if (!g_feed.playing && !g_feed.hold && queued + (double)g_feed.count / g_feed.ratio >= g_feed.target)
 	{
 		g_feed.playing = 1;
@@ -577,7 +725,8 @@ void sim_producer_step(int n)
  * slower rate the next push is further away than the device's queue
  * covers. A depth more than the deadband over the new target (a step up
  * from a slow rate, whose longer push spacing held more queued) is dropped
- * from the FIFO's oldest frames and then from the next pushes, so the cut
+ * (drop_surplus) from the FIFO's oldest frames and then from the next
+ * pushes, so the cut
  * meets the pitch step where the device's queue ends. The smoothed depth
  * restarts from the depth at the new ratio, net of the frames still to
  * drop, which the controller's depth also nets out.
@@ -594,21 +743,14 @@ void step_nominal(double rate)
 	g_feed.integ = 0.0;
 	g_feed.rescue = 0;
 	g_feed.skip_in = 0;
+	g_feed.refit = 0;
 	reset_window();
 	if (!g_feed.open && !g_feed.sim)
 		return;
-	const double surplus = device_queued_data() + g_feed.count / g_feed.ratio - g_feed.target;
+	const double surplus = queued_depth() - g_feed.target;
 	if (g_feed.playing && surplus > g_feed.deadband)
-	{
-		uint32_t drop = (uint32_t)(surplus * g_feed.ratio);
-		const uint32_t now = drop < g_feed.count ? drop : g_feed.count;
-		g_feed.tail = (g_feed.tail + now) % FEED_FIFO_FRAMES;
-		g_feed.count -= now;
-		g_feed.discarded += now;
-		g_feed.skip_in = drop - now;
-		log_event("step-drop");
-	}
-	g_feed.depth_s = device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio;
+		drop_surplus(surplus, "step-drop");
+	g_feed.depth_s = queued_depth();
 	refill();
 }
 
@@ -692,30 +834,7 @@ extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 		sim_advance();
 	}
 	for (int i = 0; i < n; i++)
-	{
-		if (g_feed.skip_in)
-		{
-			g_feed.skip_in--;
-			g_feed.discarded++;
-			continue;
-		}
-		if (g_feed.count >= FEED_FIFO_FRAMES)
-		{
-			g_feed.tail = (g_feed.tail + 1) % FEED_FIFO_FRAMES;
-			g_feed.count--;
-			g_feed.overflow++;
-			g_feed.ph[g_feed.phase].overflow++;
-			if (!g_feed.overflowing)
-			{
-				g_feed.overflowing = 1;
-				log_event("OVERFLOW");
-			}
-		}
-		g_feed.fifo[g_feed.head * 2 + 0] = frames[i * 2 + 0];
-		g_feed.fifo[g_feed.head * 2 + 1] = frames[i * 2 + 1];
-		g_feed.head = (g_feed.head + 1) % FEED_FIFO_FRAMES;
-		g_feed.count++;
-	}
+		fifo_append(frames + i * 2);
 	g_feed.pushed += (uint64_t)n;
 	g_feed.ph[g_feed.phase].pushed += (uint64_t)n;
 	if (g_feed.overflowing && g_feed.count < FEED_FIFO_FRAMES)
@@ -763,6 +882,7 @@ extern "C" void PsyX_SPUFeed_SetHold(int on)
 			g_feed.count = 0;
 			g_feed.tail = g_feed.head;
 			g_feed.pos = 0.0;
+			g_feed.fade_n = g_feed.fade_pos = 0;
 			reset_window();
 			if (g_feed.sim)
 			{
