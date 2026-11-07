@@ -64,6 +64,13 @@ typedef struct PsyX_SPUFeed_Stats {
 	unsigned long long tap_frames;  /* frames written to the device-output tap */
 	PsyX_SPUFeed_PhaseStats phase[PSYX_SPUFEED_PHASES];
 	char phase_name[PSYX_SPUFEED_PHASES][16];
+	/* Producer speed and drift (the feed's notes at FEED_SLIP_FRAMES). */
+	double drift;                   /* producer-time frames per device frame */
+	double speed;                   /* producer frames pushed per real-time frame */
+	unsigned long long drift_fits;  /* drift fits over a full window */
+	unsigned long long drift_refits;/* drift window restarts */
+	unsigned long long slips_used;  /* host slip periods counted as producer time */
+	unsigned long long slips_dropped; /* host slip periods discarded (held, or at a release) */
 } PsyX_SPUFeed_Stats;
 
 /* Create the feed's mutex and FIFO. A host that opens the device on another
@@ -148,7 +155,10 @@ void PsyX_SPUFeed_SetTap(const char* path);
 void PsyX_SPUFeed_SetTone(double hz);
 
 /* The host's total of sim slip periods (deadline periods of wall time the
- * host discarded); logged on the timeline. */
+ * host discarded). Each slipped period is 737.14 producer frames the
+ * producer did not push; the consumer adds them to the producer's time to
+ * measure the producer's speed and the device's drift against the host
+ * clock (logged on the timeline and in the stats). */
 void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods);
 
 /* Synthetic device for measurement: no OpenAL; the device consumes one

@@ -112,6 +112,33 @@
 #define FEED_PITCH_RES     0.05
 #define FEED_PITCH_SPAN    400.0
 #define FEED_PITCH_BINS    16000
+/* Producer speed and drift. The host's slip clamp discards whole sim
+ * periods of wall time a slow producer could not keep up with; each slipped
+ * period is FEED_SLIP_FRAMES producer frames not pushed (737.14 at every
+ * tick scale, since the sim period is scaled). At every consumer wake the
+ * feed samples three cumulative counts: frames the device consumed (x),
+ * frames pushed divided by the tick scale in force (p), and that plus the
+ * slipped frames divided by the tick scale (t). Over the last
+ * FEED_SPEED_WIN of device time:
+ *   drift = the least-squares slope of t against x: producer-time frames
+ *           per device frame (1 / (1 + the device's drift against the
+ *           host clock));
+ *   speed = the slope of p against x over the slope of t: the fraction of
+ *           real time the producer kept up with.
+ * FEED_SPEED_WIN spans the interval between slip lumps (at least 4
+ * periods each, every 4 / (1/s - 1) VBLs at speed s): 6.6 s at 0.99x,
+ * 3.3 s at 0.98x. The drift window restarts at a hold edge, an underrun, a
+ * drop and a tick-scale step and the prior drift is kept until the window
+ * spans FEED_SPEED_WIN again; the speed window restarts at a hold edge.
+ * Slips the host counts while held, and in the FEED_SLIP_GUARD wakes after
+ * a release, are discarded. The drift is clamped to +-FEED_DRIFT_MAX. Both
+ * fits are refreshed every FEED_FIT_EVERY wakes. */
+#define FEED_SLIP_FRAMES   (44100.0 * 37609.0 / 2250000.0)
+#define FEED_SPEED_WIN     (FEED_RATE * 8.0)
+#define FEED_SPEED_RING    4096
+#define FEED_FIT_EVERY     50
+#define FEED_SLIP_GUARD    20
+#define FEED_DRIFT_MAX     0.005
 /* Test tone (PsyX_SPUFeed_SetTone): amplitude of the sine that replaces
  * every pushed frame. */
 #define FEED_TONE_AMP      12000.0
@@ -203,6 +230,19 @@ struct Feed {
 	uint64_t  log_next = 0;            /* consumed frames at the next periodic line */
 	uint64_t  log_t0 = 0;
 	std::atomic<int> tag{0};           /* the host's tag (its VBL count) */
+	/* Producer speed and drift: samples (x, p, t) at every wake, oldest
+	 * first from ring_tail, and the device frame each window starts at. */
+	double    ring_x[FEED_SPEED_RING] = {}, ring_p[FEED_SPEED_RING] = {}, ring_t[FEED_SPEED_RING] = {};
+	uint32_t  ring_tail = 0, ring_n = 0;
+	double    cum_p = 0.0, cum_t = 0.0;   /* cumulative scaled pushed, and pushed plus slipped, frames */
+	uint64_t  sp_pushed = 0;              /* pushed at the last sample */
+	unsigned long long sp_slips = 0;      /* host slip periods at the last sample */
+	uint32_t  slip_guard = 0;             /* wakes left in which slips are discarded */
+	double    speed_x0 = 0.0, drift_x0 = 0.0; /* device frame each window starts at */
+	uint32_t  fit_wakes = 0;
+	double    drift = 1.0;   /* producer-time frames per device frame */
+	double    speed = 1.0;   /* producer frames pushed per real-time frame */
+	uint64_t  drift_fits = 0, drift_refits = 0, slips_used = 0, slips_dropped = 0;
 	double    tone_hz = 0.0;           /* test tone replacing every pushed frame, 0 = off */
 	double    tone_phase = 0.0;        /* its phase at the next pushed frame, radians */
 	int       overflowing = 0;
@@ -321,14 +361,14 @@ void log_event(const char* ev)
 	const double ms = (double)(SDL_GetTicksNS() - g_feed.log_t0) / 1e6;
 	fprintf(g_feed.log, "%10.3f %-9s tag=%d phase=%s hold=%d playing=%d pushed=%llu held=%llu taken=%llu "
 	        "overflow=%llu discarded=%llu fifo=%u dev=%d consumed=%llu data_out=%llu silence_out=%llu "
-	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu\n",
+	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f\n",
 	        ms, ev, g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
 	        g_feed.hold.load(), g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
 	        (unsigned long long)g_feed.taken, (unsigned long long)g_feed.overflow,
 	        (unsigned long long)g_feed.discarded, g_feed.count, device_queued(),
 	        (unsigned long long)g_feed.consumed, (unsigned long long)g_feed.data_out,
 	        (unsigned long long)g_feed.silence_out, (unsigned long long)g_feed.underruns,
-	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load());
+	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load(), g_feed.drift, g_feed.speed, g_feed.nominal);
 	fflush(g_feed.log);
 }
 
@@ -347,6 +387,110 @@ void reset_window(void)
 	g_feed.win_consumed0 = g_feed.consumed;
 	g_feed.fit_n = 0;
 	g_feed.fit_span = 0.0;
+}
+
+/** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_SPEED_WIN again. */
+void refit_drift(void)
+{
+	g_feed.drift_x0 = (double)g_feed.consumed;
+	g_feed.drift_refits++;
+}
+
+/** @brief Restart both windows and empty the sample ring (at a hold edge and while held). */
+void restart_speed(void)
+{
+	g_feed.ring_n = 0;
+	g_feed.speed_x0 = (double)g_feed.consumed;
+	refit_drift();
+}
+
+/** @brief The least-squares slope of `y` against the ring's device frames over every sample in the ring.
+ * @param y The ring's cumulative counts (ring_p or ring_t).
+ * @param out Receives the slope.
+ * @return 1 with a slope, 0 when the samples have no spread. */
+int ring_slope(const double* y, double* out)
+{
+	if (g_feed.ring_n < 2) return 0;
+	double mx = 0.0, my = 0.0;
+	for (uint32_t i = 0; i < g_feed.ring_n; i++)
+	{
+		const uint32_t k = (g_feed.ring_tail + i) % FEED_SPEED_RING;
+		mx += g_feed.ring_x[k];
+		my += y[k];
+	}
+	mx /= g_feed.ring_n;
+	my /= g_feed.ring_n;
+	double cxx = 0.0, cxy = 0.0;
+	for (uint32_t i = 0; i < g_feed.ring_n; i++)
+	{
+		const uint32_t k = (g_feed.ring_tail + i) % FEED_SPEED_RING;
+		const double dx = g_feed.ring_x[k] - mx;
+		cxx += dx * dx;
+		cxy += dx * (y[k] - my);
+	}
+	if (cxx <= 0.0) return 0;
+	*out = cxy / cxx;
+	return 1;
+}
+
+/** @brief Sample the producer's pushed and slipped frames against the device's consumed frames, and refit the producer speed and the drift every FEED_FIT_EVERY wakes once their windows span FEED_SPEED_WIN.
+ *
+ * Runs at every consumer wake before the producer's requests are applied,
+ * so the frames pushed since the last wake are scaled by the tick scale
+ * they were pushed at. Slips the host counted while held or in the guard
+ * after a release are dropped from the producer's time. */
+void update_speed(void)
+{
+	const unsigned long long slips = g_feed.sim_slips.load(std::memory_order_relaxed);
+	unsigned long long dslip = slips >= g_feed.sp_slips ? slips - g_feed.sp_slips : 0;
+	g_feed.sp_slips = slips;
+	const uint64_t dpush = g_feed.pushed - g_feed.sp_pushed;
+	g_feed.sp_pushed = g_feed.pushed;
+	if (g_feed.hold.load(std::memory_order_relaxed) || g_feed.slip_guard)
+	{
+		g_feed.slips_dropped += dslip;
+		dslip = 0;
+		if (g_feed.slip_guard) g_feed.slip_guard--;
+		if (g_feed.hold.load(std::memory_order_relaxed))
+		{
+			restart_speed();
+			return;
+		}
+	}
+	g_feed.slips_used += dslip;
+	g_feed.cum_p += (double)dpush / g_feed.nominal;
+	g_feed.cum_t += ((double)dpush + (double)dslip * FEED_SLIP_FRAMES) / g_feed.nominal;
+	const double x = (double)g_feed.consumed;
+	if (g_feed.ring_n)
+	{
+		const uint32_t last = (g_feed.ring_tail + g_feed.ring_n - 1) % FEED_SPEED_RING;
+		if (x <= g_feed.ring_x[last]) return;
+	}
+	if (g_feed.ring_n == FEED_SPEED_RING)
+	{
+		g_feed.ring_tail = (g_feed.ring_tail + 1) % FEED_SPEED_RING;
+		g_feed.ring_n--;
+	}
+	const uint32_t k = (g_feed.ring_tail + g_feed.ring_n++) % FEED_SPEED_RING;
+	g_feed.ring_x[k] = x;
+	g_feed.ring_p[k] = g_feed.cum_p;
+	g_feed.ring_t[k] = g_feed.cum_t;
+	while (g_feed.ring_n > 2 && g_feed.ring_x[g_feed.ring_tail] < x - FEED_SPEED_WIN)
+	{
+		g_feed.ring_tail = (g_feed.ring_tail + 1) % FEED_SPEED_RING;
+		g_feed.ring_n--;
+	}
+	if (++g_feed.fit_wakes < FEED_FIT_EVERY) return;
+	g_feed.fit_wakes = 0;
+	double st = 0.0, sp = 0.0;
+	if (x - g_feed.speed_x0 >= FEED_SPEED_WIN && ring_slope(g_feed.ring_t, &st) && ring_slope(g_feed.ring_p, &sp)
+	    && st > 0.0)
+		g_feed.speed = sp / st;
+	if (x - g_feed.drift_x0 >= FEED_SPEED_WIN && ring_slope(g_feed.ring_t, &st))
+	{
+		g_feed.drift = fmin(fmax(st, 1.0 - FEED_DRIFT_MAX), 1.0 + FEED_DRIFT_MAX);
+		g_feed.drift_fits++;
+	}
 }
 
 /** @brief Frames of data queued at the device plus the FIFO in output frames, net of the pushed frames still to drop.
@@ -436,6 +580,7 @@ void drop_input(uint32_t n)
 void drop_surplus(double surplus, const char* ev)
 {
 	drop_input((uint32_t)(surplus * g_feed.ratio));
+	refit_drift();
 	log_event(ev);
 	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
@@ -722,6 +867,7 @@ void starve(void)
 	{
 		g_feed.underruns++;
 		g_feed.ph[g_feed.phase].underruns++;
+		refit_drift();
 	}
 	log_event(g_feed.hold ? "drain" : "UNDERRUN");
 }
@@ -803,6 +949,7 @@ void step_nominal(double rate)
 	g_feed.skip_in = 0;
 	g_feed.refit = 0;
 	reset_window();
+	refit_drift();
 	if (!g_feed.open && !g_feed.sim)
 		return;
 	const double surplus = queued_depth() - g_feed.target;
@@ -829,8 +976,10 @@ void apply_requests(void)
 		const int on = g_feed.hold.load(std::memory_order_acquire);
 		g_feed.playing = 0;
 		g_feed.integ = 0.0;
+		restart_speed();
 		if (!on)
 		{
+			g_feed.slip_guard = FEED_SLIP_GUARD;
 			reset_window();
 			if (g_feed.sim && g_feed.sim_start_stall > 0.0)
 			{
@@ -853,6 +1002,7 @@ void consume(void)
 {
 	if (!g_feed.sim)
 		reclaim_al();
+	update_speed();
 	apply_requests();
 	update_rate();
 	refill();
@@ -1071,7 +1221,7 @@ extern "C" void PsyX_SPUFeed_SetLog(const char* path)
 	g_feed.log_t0 = SDL_GetTicksNS();
 	g_feed.log_next = 0;
 	if (g_feed.log)
-		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips\n", g_feed.log);
+		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips drift speed nominal\n", g_feed.log);
 	SDL_UnlockMutex(g_feed.mx);
 }
 
@@ -1144,6 +1294,12 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->silence_out = g_feed.silence_out;
 	out->out_hash = g_feed.out_hash;
 	out->tap_frames = g_feed.tap_frames;
+	out->drift = g_feed.drift;
+	out->speed = g_feed.speed;
+	out->drift_fits = g_feed.drift_fits;
+	out->drift_refits = g_feed.drift_refits;
+	out->slips_used = g_feed.slips_used;
+	out->slips_dropped = g_feed.slips_dropped;
 	if (g_feed.tap) fflush(g_feed.tap);
 	pitch_stats(out);
 	for (int i = 0; i < PSYX_SPUFEED_PHASES; i++)
