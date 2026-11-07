@@ -4,6 +4,7 @@
 #include <AL/al.h>
 #include <AL/alc.h>
 #include <AL/alext.h>
+#include <atomic>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,6 +26,10 @@
 #define FEED_BUFFERS       48
 #define FEED_BUF_FRAMES    256            /* frames per queued device buffer */
 #define FEED_SILENCE_MIN   (2 * FEED_PERIOD) /* queued while no data plays */
+/* Consumer wake period: the consumer thread reclaims and refills every
+ * 5 ms of its clock (wall time for OpenAL, virtual time for the synthetic
+ * device), under a quarter of one 1024-frame device period. */
+#define FEED_WAKE_NS       5000000LL
 /* Ratio controller. Every move of the ratio is a pitch change, so the ratio
  * follows the producer/device rate and leaves the depth alone while it stays
  * near the target; the depth is corrected only past a deadband.
@@ -136,7 +141,14 @@ struct Feed {
 	 * window start, exponentially weighted means and (co)variances. */
 	double    fit_mx = 0.0, fit_my = 0.0, fit_cxx = 0.0, fit_cxy = 0.0, fit_span = 0.0, fit_x = 0.0;
 	int       fit_n = 0;
-	int       hold = 1;      /* the producer is not real-time; the feed starts held */
+	/* Producer-to-consumer requests. The producer writes them without
+	 * waiting for the consumer; the consumer applies them at its next wake
+	 * (apply_requests). */
+	std::atomic<int>      hold{1};        /* the producer is not real-time; the feed starts held */
+	std::atomic<unsigned> hold_gen{0};    /* bumped at every hold edge */
+	unsigned              hold_seen = 0;  /* the last edge the consumer applied */
+	std::atomic<double>   nominal_req{1.0};       /* the nominal rate the producer asked for */
+	std::atomic<unsigned long long> sim_slips{0}; /* the host's sim slip periods so far */
 	int       playing = 0;   /* data (not silence) is being queued */
 
 	/* Device: an OpenAL streaming source, or the synthetic device. */
@@ -151,12 +163,17 @@ struct Feed {
 	int       sim = 0;
 	double    sim_drift = 0.0;
 	uint64_t  sim_rng = 1;
-	double    sim_prod_nominal = 0.0;  /* producer's nominal time, s */
-	double    sim_prod_now = 0.0;      /* time of the latest push, s */
-	double    sim_next_stall = 0.0;
+	int       sim_started = 0;         /* the clock has reached the synthetic device */
+	double    sim_now = 0.0;           /* the device clock at the current wake, s */
+	long long sim_wake_next = 0;       /* clock instant of the next consumer wake, ns */
+	int       sim_stall_armed = 0;     /* the producer model's stall schedule has started */
+	double    sim_next_stall = 0.0;    /* producer model: clock instant of the next stall, s */
 	double    sim_dev_next = 0.0;      /* device time of the next period, s */
 	int       sim_queued = 0;          /* frames queued to the synthetic device */
 	double    sim_start_stall = 0.0;   /* device stall at the first release, s */
+	/* Device-output tap: every frame the device plays, in order. */
+	FILE*     tap = nullptr;
+	uint64_t  tap_frames = 0;
 
 	/* Measurement. Input frames: pushed = taken + overflow + discarded +
 	 * the FIFO's count. Output frames: consumed = data_out + silence_out
@@ -165,13 +182,13 @@ struct Feed {
 	uint64_t  taken = 0, discarded = 0, data_out = 0, silence_out = 0;
 	uint64_t  out_hash = 0xcbf29ce484222325ULL;  /* FNV-1a over every data frame queued to the device */
 	int       buf_silence[FEED_BUFFERS] = {};
-	int       phase = 0;
+	std::atomic<int> phase{0};
 	char      phase_name[PSYX_SPUFEED_PHASES][16] = {};
 	PsyX_SPUFeed_PhaseStats ph[PSYX_SPUFEED_PHASES] = {};
 	FILE*     log = nullptr;
 	uint64_t  log_next = 0;            /* consumed frames at the next periodic line */
 	uint64_t  log_t0 = 0;
-	int       tag = 0;                 /* the host's tag (its VBL count) */
+	std::atomic<int> tag{0};           /* the host's tag (its VBL count) */
 	int       overflowing = 0;
 	uint64_t  win_pushed0 = 0, win_consumed0 = 0;
 	int       depth_min = 1 << 30;
@@ -288,14 +305,14 @@ void log_event(const char* ev)
 	const double ms = (double)(SDL_GetTicksNS() - g_feed.log_t0) / 1e6;
 	fprintf(g_feed.log, "%10.3f %-9s tag=%d phase=%s hold=%d playing=%d pushed=%llu held=%llu taken=%llu "
 	        "overflow=%llu discarded=%llu fifo=%u dev=%d consumed=%llu data_out=%llu silence_out=%llu "
-	        "underruns=%llu ratio=%.5f rate=%.5f\n",
-	        ms, ev, g_feed.tag, g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
-	        g_feed.hold, g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
+	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu\n",
+	        ms, ev, g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
+	        g_feed.hold.load(), g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
 	        (unsigned long long)g_feed.taken, (unsigned long long)g_feed.overflow,
 	        (unsigned long long)g_feed.discarded, g_feed.count, device_queued(),
 	        (unsigned long long)g_feed.consumed, (unsigned long long)g_feed.data_out,
 	        (unsigned long long)g_feed.silence_out, (unsigned long long)g_feed.underruns,
-	        g_feed.ratio, g_feed.rate);
+	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load());
 	fflush(g_feed.log);
 }
 
@@ -572,6 +589,23 @@ void hash_frames(int n)
 	g_feed.out_hash = h;
 }
 
+/** @brief Append `n` frames to the device-output tap: `frames`, or silence when NULL.
+ * @param frames Interleaved L, R frames, or NULL for silence.
+ * @param n Frames. */
+void tap_write(const int16_t* frames, int n)
+{
+	if (!g_feed.tap || n <= 0) return;
+	if (frames)
+		fwrite(frames, 4, (size_t)n, g_feed.tap);
+	else
+	{
+		static const int16_t zero[FEED_PERIOD * 2] = {};
+		for (int left = n; left > 0; left -= FEED_PERIOD)
+			fwrite(zero, 4, (size_t)(left < FEED_PERIOD ? left : FEED_PERIOD), g_feed.tap);
+	}
+	g_feed.tap_frames += (uint64_t)n;
+}
+
 /** @brief Queue one device buffer of `n` frames from s_fill (OpenAL only); 0 when no buffer is free. */
 int queue_al(int n, int silence)
 {
@@ -585,6 +619,7 @@ int queue_al(int n, int silence)
 	g_feed.buf_frames[slot] = n;
 	g_feed.buf_silence[slot] = silence;
 	g_feed.queue_order[g_feed.queue_n++] = (uint32_t)slot;
+	tap_write(s_fill, n);
 	return 1;
 }
 
@@ -620,7 +655,10 @@ void refill(void)
 			if (n == 0) break;
 			hash_frames(n);
 			if (g_feed.sim)
+			{
 				g_feed.sim_queued += n;
+				tap_write(s_fill, n);
+			}
 			else if (!queue_al(n, 0))
 				break;
 			queued += n;
@@ -678,11 +716,12 @@ void reclaim_al(void)
 		starve();
 }
 
-/** @brief Run the synthetic device's periods up to the producer's current time: each consumes FEED_PERIOD frames, the shortfall played as silence; a short period while data plays starves. */
-void sim_advance(void)
+/** @brief Run the synthetic device's periods that start at or before `to` on its clock: each consumes FEED_PERIOD frames, the shortfall played as silence; a short period while data plays starves.
+ * @param to The device clock, s. */
+void sim_advance(double to)
 {
 	const double period = (double)FEED_PERIOD / (FEED_RATE * (1.0 + g_feed.sim_drift));
-	while (g_feed.sim_dev_next <= g_feed.sim_prod_now)
+	while (g_feed.sim_dev_next <= to)
 	{
 		g_feed.sim_dev_next += period;
 		if (g_feed.sim_queued >= FEED_PERIOD)
@@ -694,27 +733,13 @@ void sim_advance(void)
 		{
 			g_feed.data_out += (uint64_t)g_feed.sim_queued;
 			g_feed.silence_out += (uint64_t)(FEED_PERIOD - g_feed.sim_queued);
+			tap_write(nullptr, FEED_PERIOD - g_feed.sim_queued);
 			g_feed.sim_queued = 0;
 			starve();
 		}
 		g_feed.consumed += FEED_PERIOD;
 		note_depth(g_feed.sim_queued);
 	}
-}
-
-/** @brief Advance the synthetic producer clock for `n` pushed frames: nominal time at 44.1 kHz times the producer's nominal rate, delayed by a 45 ms stall every 1.5-2.5 s (the pushes after it arrive at once until the schedule is met) and 0-1 ms jitter otherwise. */
-void sim_producer_step(int n)
-{
-	g_feed.sim_prod_nominal += (double)n / (FEED_RATE * g_feed.nominal);
-	double t = g_feed.sim_prod_nominal + (double)(sim_rand() % 1000) * 1e-6;
-	if (g_feed.sim_prod_nominal >= g_feed.sim_next_stall)
-	{
-		t = g_feed.sim_prod_nominal + 0.045;
-		g_feed.sim_next_stall = g_feed.sim_prod_nominal + 1.5 + (double)(sim_rand() % 1000) * 1e-3;
-	}
-	if (t < g_feed.sim_prod_now)
-		t = g_feed.sim_prod_now;   /* a delayed push holds the ones behind it */
-	g_feed.sim_prod_now = t;
 }
 
 /** @brief Step the producer's nominal rate to `rate`: rescale the rate estimate and the ratio by new/old, size the target for the new push spacing, and drop the depth's surplus over the new target.
@@ -752,6 +777,53 @@ void step_nominal(double rate)
 		drop_surplus(surplus, "step-drop");
 	g_feed.depth_s = queued_depth();
 	refill();
+}
+
+/** @brief Apply the producer's requests: a hold edge (stop data, restart the depth trim and, at a release, the rate fit and the synthetic device's start stall) and a nominal-rate change (step_nominal).
+ *
+ * Runs on the consumer at its wake, under the feed's mutex. The FIFO side
+ * of a release (the frames from before the hold are discarded) is done by
+ * PsyX_SPUFeed_SetHold itself, so frames the producer pushes after the
+ * release are never discarded by a late edge. Two edges between wakes
+ * apply as one at the current hold state. */
+void apply_requests(void)
+{
+	const unsigned gen = g_feed.hold_gen.load(std::memory_order_acquire);
+	if (gen != g_feed.hold_seen)
+	{
+		g_feed.hold_seen = gen;
+		const int on = g_feed.hold.load(std::memory_order_acquire);
+		g_feed.playing = 0;
+		g_feed.integ = 0.0;
+		if (!on)
+		{
+			reset_window();
+			if (g_feed.sim && g_feed.sim_start_stall > 0.0)
+			{
+				g_feed.sim_dev_next = g_feed.sim_now + g_feed.sim_start_stall;
+				g_feed.sim_start_stall = 0.0;
+			}
+		}
+		log_event(on ? "hold" : "release");
+	}
+	const double want = g_feed.nominal_req.load(std::memory_order_acquire);
+	if (want > 0.0 && want != g_feed.nominal)
+		step_nominal(want);
+}
+
+/** @brief One consumer wake: reclaim the device's finished buffers (OpenAL), apply the producer's requests, update the rate fit, queue resampled frames up to the target, and sample the pitch and the timeline.
+ *
+ * The synthetic device's periods up to the wake are run by the caller
+ * (PsyX_SPUFeed_SimRunTo). The caller holds the feed's mutex. */
+void consume(void)
+{
+	if (!g_feed.sim)
+		reclaim_al();
+	apply_requests();
+	update_rate();
+	refill();
+	note_pitch();
+	log_periodic();
 }
 
 } // namespace
@@ -813,30 +885,35 @@ extern "C" void PsyX_SPUFeed_Simulate(double drift, unsigned int seed, double st
 	g_feed.sim = 1;
 	g_feed.sim_drift = drift;
 	g_feed.sim_rng = seed ? seed : 1;
-	g_feed.sim_next_stall = 1.0;
 	g_feed.sim_start_stall = start_stall > 0.0 ? start_stall : 0.0;
+}
+
+extern "C" int PsyX_SPUFeed_Simulated(void)
+{
+	return g_feed.sim;
+}
+
+extern "C" long long PsyX_SPUFeed_WakePeriodNs(void)
+{
+	return FEED_WAKE_NS;
 }
 
 extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 {
 	if (!g_feed.mx || !frames || n <= 0 || (!g_feed.open && !g_feed.sim)) return;
 	SDL_LockMutex(g_feed.mx);
-	if (g_feed.hold)
+	const int phase = g_feed.phase.load(std::memory_order_relaxed);
+	if (g_feed.hold.load(std::memory_order_relaxed))
 	{
 		g_feed.held += (uint64_t)n;
-		g_feed.ph[g_feed.phase].held += (uint64_t)n;
+		g_feed.ph[phase].held += (uint64_t)n;
 		SDL_UnlockMutex(g_feed.mx);
 		return;
-	}
-	if (g_feed.sim)
-	{
-		sim_producer_step(n);
-		sim_advance();
 	}
 	for (int i = 0; i < n; i++)
 		fifo_append(frames + i * 2);
 	g_feed.pushed += (uint64_t)n;
-	g_feed.ph[g_feed.phase].pushed += (uint64_t)n;
+	g_feed.ph[phase].pushed += (uint64_t)n;
 	if (g_feed.overflowing && g_feed.count < FEED_FIFO_FRAMES)
 	{
 		g_feed.overflowing = 0;
@@ -845,19 +922,58 @@ extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 	SDL_UnlockMutex(g_feed.mx);
 }
 
-extern "C" void PsyX_SPUFeed_Pump(void)
+extern "C" void PsyX_SPUFeed_Consume(void)
 {
-	if (!g_feed.mx || (!g_feed.open && !g_feed.sim)) return;
+	if (!g_feed.mx) return;
 	SDL_LockMutex(g_feed.mx);
-	if (g_feed.sim)
-		sim_advance();
-	else
-		reclaim_al();
-	update_rate();
-	refill();
-	note_pitch();
-	log_periodic();
+	if (g_feed.open && !g_feed.sim)
+		consume();
 	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_SimRunTo(long long now_ns)
+{
+	if (!g_feed.mx || !g_feed.sim) return;
+	SDL_LockMutex(g_feed.mx);
+	if (!g_feed.sim_started)
+	{
+		/* The device starts with the clock's first step. */
+		g_feed.sim_started = 1;
+		g_feed.sim_wake_next = now_ns;
+		g_feed.sim_dev_next = (double)now_ns * 1e-9;
+	}
+	while (g_feed.sim_wake_next <= now_ns)
+	{
+		g_feed.sim_now = (double)g_feed.sim_wake_next * 1e-9;
+		sim_advance(g_feed.sim_now);
+		consume();
+		g_feed.sim_wake_next += FEED_WAKE_NS;
+	}
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" double PsyX_SPUFeed_SimProducerDelay(long long now_ns)
+{
+	if (!g_feed.mx || !g_feed.sim) return 0.0;
+	SDL_LockMutex(g_feed.mx);
+	const double t = (double)now_ns * 1e-9;
+	if (!g_feed.sim_stall_armed)
+	{
+		g_feed.sim_stall_armed = 1;
+		g_feed.sim_next_stall = t + 1.0;
+	}
+	double d = (double)(sim_rand() % 1000) * 1e-6;
+	if (t >= g_feed.sim_next_stall)
+	{
+		/* 45 ms, at most 3 VBL periods at the nominal rate: a longer stall
+		 * passes the host's slip threshold (4 periods) and the host
+		 * discards the time instead of catching up. */
+		const double vbl_s = 37609.0 / 2250000.0 / g_feed.nominal_req.load(std::memory_order_acquire);
+		d = fmin(0.045, 3.0 * vbl_s);
+		g_feed.sim_next_stall = t + 1.5 + (double)(sim_rand() % 1000) * 1e-3;
+	}
+	SDL_UnlockMutex(g_feed.mx);
+	return d;
 }
 
 extern "C" void PsyX_SPUFeed_SetHold(int on)
@@ -865,33 +981,23 @@ extern "C" void PsyX_SPUFeed_SetHold(int on)
 	if (!g_feed.mx) return;
 	SDL_LockMutex(g_feed.mx);
 	on = on ? 1 : 0;
-	if (on != g_feed.hold)
+	if (on != g_feed.hold.load(std::memory_order_relaxed))
 	{
-		g_feed.hold = on;
-		/* Data restarts from the target after a hold either way; the
-		 * device plays out what it holds, then silence. The depth trim
-		 * restarts from zero: an error integrated before the hold
-		 * measured a FIFO the release discards. */
-		g_feed.playing = 0;
-		g_feed.integ = 0.0;
 		if (!on)
 		{
 			/* Restart from silence: the frames left from before the hold
-			 * belong to a timeline the device has already moved past. */
+			 * belong to a timeline the device has already moved past. The
+			 * consumer restarts data, the depth trim and the rate fit when
+			 * it applies the edge (apply_requests). */
 			g_feed.discarded += g_feed.count;
 			g_feed.count = 0;
 			g_feed.tail = g_feed.head;
 			g_feed.pos = 0.0;
+			g_feed.skip_in = 0;
 			g_feed.fade_n = g_feed.fade_pos = 0;
-			reset_window();
-			if (g_feed.sim)
-			{
-				g_feed.sim_prod_nominal = g_feed.sim_prod_now = g_feed.sim_dev_next;
-				g_feed.sim_dev_next += g_feed.sim_start_stall;
-				g_feed.sim_start_stall = 0.0;
-			}
 		}
-		log_event(on ? "hold" : "release");
+		g_feed.hold.store(on, std::memory_order_release);
+		g_feed.hold_gen.fetch_add(1, std::memory_order_acq_rel);
 	}
 	SDL_UnlockMutex(g_feed.mx);
 }
@@ -903,10 +1009,10 @@ extern "C" void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag)
 	SDL_LockMutex(g_feed.mx);
 	if (name && !g_feed.phase_name[phase][0])
 		snprintf(g_feed.phase_name[phase], sizeof g_feed.phase_name[phase], "%s", name);
-	g_feed.tag = tag;
-	if (phase != g_feed.phase)
+	g_feed.tag.store(tag, std::memory_order_relaxed);
+	if (phase != g_feed.phase.load(std::memory_order_relaxed))
 	{
-		g_feed.phase = phase;
+		g_feed.phase.store(phase, std::memory_order_relaxed);
 		log_event("phase");
 	}
 	SDL_UnlockMutex(g_feed.mx);
@@ -921,19 +1027,30 @@ extern "C" void PsyX_SPUFeed_SetLog(const char* path)
 	g_feed.log_t0 = SDL_GetTicksNS();
 	g_feed.log_next = 0;
 	if (g_feed.log)
-		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate\n", g_feed.log);
+		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips\n", g_feed.log);
+	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" void PsyX_SPUFeed_SetTap(const char* path)
+{
+	if (!g_feed.mx) g_feed.mx = SDL_CreateMutex();
+	SDL_LockMutex(g_feed.mx);
+	if (g_feed.tap) fclose(g_feed.tap);
+	g_feed.tap = (path && *path) ? fopen(path, "wb") : nullptr;
+	g_feed.tap_frames = 0;
 	SDL_UnlockMutex(g_feed.mx);
 }
 
 extern "C" void PsyX_SPUFeed_SetNominalRate(double rate)
 {
-	if (!g_feed.mx || rate <= 0.0) return;
-	SDL_LockMutex(g_feed.mx);
-	if (rate != g_feed.nominal)
-		step_nominal(rate);
-	SDL_UnlockMutex(g_feed.mx);
+	if (rate > 0.0)
+		g_feed.nominal_req.store(rate, std::memory_order_release);
 }
 
+extern "C" void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods)
+{
+	g_feed.sim_slips.store(periods, std::memory_order_relaxed);
+}
 extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 {
 	if (!out) return;
@@ -973,6 +1090,8 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->data_out = g_feed.data_out;
 	out->silence_out = g_feed.silence_out;
 	out->out_hash = g_feed.out_hash;
+	out->tap_frames = g_feed.tap_frames;
+	if (g_feed.tap) fflush(g_feed.tap);
 	pitch_stats(out);
 	for (int i = 0; i < PSYX_SPUFEED_PHASES; i++)
 	{

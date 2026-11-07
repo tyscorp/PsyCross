@@ -1754,8 +1754,6 @@ void PsyX_SPUAL_TickEnvelope(int samples)
 		samples -= n;
 	}
 	SDL_UnlockMutex(g_SpuMutex);
-	if (!s_speculating)
-		PsyX_SPUFeed_Pump();
 }
 
 extern "C" void PsyX_SPUAL_Speculate(int on, int commit)

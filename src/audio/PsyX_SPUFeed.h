@@ -13,7 +13,14 @@
  * over the target (a rate estimate lagging a producer that sped up) is
  * cut out at once with a 256-frame crossfade, and the rate estimate
  * restarts. A synthetic device (PsyX_SPUFeed_Simulate)
- * replaces OpenAL for measurement without one. */
+ * replaces OpenAL for measurement without one.
+ *
+ * Threads: the producer (the SPU render) pushes and sets the hold, the
+ * phase and the nominal rate; one consumer thread (the host's) runs
+ * PsyX_SPUFeed_Consume or PsyX_SPUFeed_SimRunTo, which alone touch the
+ * device, the resampler and the ratio controller. The FIFO is shared under
+ * the feed's mutex; the hold, the phase, the nominal rate and the host's
+ * slip count cross as atomics the consumer applies at its next wake. */
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +61,7 @@ typedef struct PsyX_SPUFeed_Stats {
 	double pitch_p99_c;             /* 99th percentile of |ratio - median| */
 	double pitch_max_c;             /* the sample farthest from the median, signed */
 	unsigned long long out_hash;    /* FNV-1a over every data frame queued to the device */
+	unsigned long long tap_frames;  /* frames written to the device-output tap */
 	PsyX_SPUFeed_PhaseStats phase[PSYX_SPUFEED_PHASES];
 	char phase_name[PSYX_SPUFEED_PHASES][16];
 } PsyX_SPUFeed_Stats;
@@ -72,10 +80,31 @@ void PsyX_SPUFeed_Close(void);
 /* Producer side: append `n` stereo frames (interleaved L,R). */
 void PsyX_SPUFeed_Push(const short* frames, int n);
 
-/* Reclaim the buffers the device finished, update the depth and rate
- * estimates, and queue resampled frames up to the target. Called after
- * every push and by the host loop. */
-void PsyX_SPUFeed_Pump(void);
+/* Consumer side, OpenAL device: reclaim the buffers the device finished,
+ * apply the producer's pending hold edge and nominal-rate change, update the
+ * depth and rate estimates, and queue resampled frames up to the target.
+ * Called by the consumer thread every PsyX_SPUFeed_WakePeriodNs(); a no-op
+ * on the synthetic device. */
+void PsyX_SPUFeed_Consume(void);
+
+/* The consumer's wake period, ns. */
+long long PsyX_SPUFeed_WakePeriodNs(void);
+
+/* Consumer side, synthetic device: run the device and the consumer's wakes
+ * (one every wake period, each the work of PsyX_SPUFeed_Consume) up to the
+ * clock instant `now_ns`. The first call starts the device's clock. */
+void PsyX_SPUFeed_SimRunTo(long long now_ns);
+
+/* 1 when the synthetic device replaces OpenAL. */
+int  PsyX_SPUFeed_Simulated(void);
+
+/* The synthetic producer's delay before its next push at clock instant
+ * `now_ns`, s: a stall of 45 ms, at most 3 VBL periods at the nominal rate
+ * (under the host's 4-period slip threshold), every 1.5-2.5 s (from 1 s
+ * after the first call), else 0-1 ms of jitter, from the seeded generator. A push delayed past the next
+ * one's schedule holds the ones behind it, which then arrive at once. 0
+ * without the synthetic device. */
+double PsyX_SPUFeed_SimProducerDelay(long long now_ns);
 
 /* Hold: the producer is not running in real time (boot, paused,
  * fast-forward). The feed starts held. Pushes are dropped and the device plays out its queue, then silence,
@@ -85,7 +114,8 @@ void PsyX_SPUFeed_Pump(void);
 void PsyX_SPUFeed_SetHold(int on);
 
 /* The producer's nominal rate relative to real time (1.0; 0.5 when the
- * host runs its guest at half speed). A change steps the rate estimate and
+ * host runs its guest at half speed): a request the consumer applies at its
+ * next wake, so it may be made before the consumer starts. A change steps the rate estimate and
  * the resampling ratio by new/old at once, so the queued depth holds its
  * target through the change and the pitch steps with the producer; the
  * estimate then tracks the drift between the producer's and the device's
@@ -104,13 +134,22 @@ void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag);
  * NULL or "" closes it. */
 void PsyX_SPUFeed_SetLog(const char* path);
 
+/* Device-output tap: every frame the device plays, in order, as raw s16
+ * stereo 44.1 kHz (data and silence as queued to OpenAL; on the synthetic
+ * device the data as queued and the silence of each short period). NULL or
+ * "" closes it. */
+void PsyX_SPUFeed_SetTap(const char* path);
+
+/* The host's total of sim slip periods (deadline periods of wall time the
+ * host discarded); logged on the timeline. */
+void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods);
+
 /* Synthetic device for measurement: no OpenAL; the device consumes one
- * 1024-frame period at a time on a virtual clock that runs `drift` faster
- * than the producer's 44.1 kHz times its nominal rate (drift -0.024 =
- * device 2.4% slow),
- * and the producer's pushes arrive with jitter and periodic 45 ms stalls
- * followed by catch-up bursts, from a seeded generator. The device consumes
- * nothing for `start_stall` seconds after the first release from hold. */
+ * 1024-frame period at a time on the clock PsyX_SPUFeed_SimRunTo advances,
+ * at 44.1 kHz times (1 + `drift`) of that clock (drift -0.024 = device 2.4%
+ * slow). `seed` seeds the producer model (PsyX_SPUFeed_SimProducerDelay).
+ * The device consumes nothing for `start_stall` seconds after the first
+ * release from hold. */
 void PsyX_SPUFeed_Simulate(double drift, unsigned int seed, double start_stall);
 
 void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out);
