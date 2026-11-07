@@ -112,6 +112,10 @@
 #define FEED_PITCH_RES     0.05
 #define FEED_PITCH_SPAN    400.0
 #define FEED_PITCH_BINS    16000
+/* Test tone (PsyX_SPUFeed_SetTone): amplitude of the sine that replaces
+ * every pushed frame. */
+#define FEED_TONE_AMP      12000.0
+#define FEED_TWO_PI        6.283185307179586
 
 namespace {
 
@@ -199,6 +203,8 @@ struct Feed {
 	uint64_t  log_next = 0;            /* consumed frames at the next periodic line */
 	uint64_t  log_t0 = 0;
 	std::atomic<int> tag{0};           /* the host's tag (its VBL count) */
+	double    tone_hz = 0.0;           /* test tone replacing every pushed frame, 0 = off */
+	double    tone_phase = 0.0;        /* its phase at the next pushed frame, radians */
 	int       overflowing = 0;
 	uint64_t  win_pushed0 = 0, win_consumed0 = 0;
 	int       depth_min = 1 << 30;
@@ -939,7 +945,17 @@ extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 		return;
 	}
 	for (int i = 0; i < n; i++)
-		fifo_append(frames + i * 2);
+	{
+		if (g_feed.tone_hz > 0.0)
+		{
+			const int16_t v = (int16_t)lrint(FEED_TONE_AMP * sin(g_feed.tone_phase));
+			const int16_t f[2] = { v, v };
+			g_feed.tone_phase = fmod(g_feed.tone_phase + FEED_TWO_PI * g_feed.tone_hz / FEED_RATE, FEED_TWO_PI);
+			fifo_append(f);
+		}
+		else
+			fifo_append(frames + i * 2);
+	}
 	g_feed.pushed += (uint64_t)n;
 	g_feed.ph[phase].pushed += (uint64_t)n;
 	if (g_feed.overflowing && g_feed.count < FEED_FIFO_FRAMES)
@@ -1073,6 +1089,15 @@ extern "C" void PsyX_SPUFeed_SetNominalRate(double rate)
 {
 	if (rate > 0.0)
 		g_feed.nominal_req.store(rate, std::memory_order_release);
+}
+
+extern "C" void PsyX_SPUFeed_SetTone(double hz)
+{
+	if (!g_feed.mx) g_feed.mx = SDL_CreateMutex();
+	SDL_LockMutex(g_feed.mx);
+	g_feed.tone_hz = hz > 0.0 ? hz : 0.0;
+	g_feed.tone_phase = 0.0;
+	SDL_UnlockMutex(g_feed.mx);
 }
 
 extern "C" void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods)

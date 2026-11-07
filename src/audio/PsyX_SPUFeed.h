@@ -140,6 +140,13 @@ void PsyX_SPUFeed_SetLog(const char* path);
  * "" closes it. */
 void PsyX_SPUFeed_SetTap(const char* path);
 
+/* Test tone: every frame pushed from now on is replaced by a sine of `hz`
+ * (both channels, amplitude 12000) whose phase advances one frame per
+ * pushed frame, so the tone is in the producer's time and its pitch at the
+ * device output reads the ratio (tools/audio_tone_pitch.py over the tap).
+ * 0 turns it off. */
+void PsyX_SPUFeed_SetTone(double hz);
+
 /* The host's total of sim slip periods (deadline periods of wall time the
  * host discarded); logged on the timeline. */
 void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods);
