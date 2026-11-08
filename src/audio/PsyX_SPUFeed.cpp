@@ -104,18 +104,23 @@
  * scaled). At every consumer wake the feed samples three cumulative counts:
  * frames the device consumed (x), frames pushed divided by the tick scale
  * in force (p), and that plus the behind frames divided by the tick scale
- * (t), which runs continuous with real time. Over the last FEED_SPEED_WIN
- * of device time:
- *   drift = the least-squares slope of t against x: producer-time frames
- *           per device frame (1 / (1 + the device's drift against the
- *           host clock));
- *   speed = the slope of p against x over the slope of t: the fraction of
- *           real time the producer kept up with.
+ * (t), which runs continuous with real time. The fits:
+ *   drift = the least-squares slope of t against x over every sample
+ *           since the drift window restarted, first taken once it spans
+ *           FEED_DRIFT_SPAN, its noise then falling as the window grows (a
+ *           real device's buffer reclaims and the host's frame pacing make
+ *           an 8 s fit wander +-0.15%, 2.6 cents; from 20 s the fit stays
+ *           within 0.25 cents):
+ *           producer-time frames per device frame (1 / (1 + the device's
+ *           drift against the host clock));
+ *   speed = the slope of p against x over the slope of t over the last
+ *           FEED_SPEED_WIN: the fraction of real time the producer kept up
+ *           with.
  * FEED_SPEED_WIN spans the interval between slip lumps (at least 4
  * periods each, every 4 / (1/s - 1) VBLs at speed s): 6.6 s at 0.99x,
  * 3.3 s at 0.98x. The drift window restarts at a hold edge, an underrun, a
  * drop, a tick-scale step and a slip, and the prior drift is kept until
- * the window spans FEED_SPEED_WIN again, so the drift is measured while
+ * the window spans FEED_DRIFT_SPAN, so the drift is measured while
  * the producer keeps up and held through a slow stretch; the speed window
  * restarts at a hold edge.
  * Behind periods the host counts while held, and in the FEED_SLIP_GUARD
@@ -123,10 +128,44 @@
  * +-FEED_DRIFT_MAX. Both fits are refreshed every FEED_FIT_EVERY wakes. */
 #define FEED_SLIP_FRAMES   (44100.0 * 37609.0 / 2250000.0)
 #define FEED_SPEED_WIN     (FEED_RATE * 8.0)
+#define FEED_DRIFT_SPAN    (FEED_RATE * 20.0)
 #define FEED_SPEED_RING    4096
 #define FEED_FIT_EVERY     50
 #define FEED_SLIP_GUARD    20
 #define FEED_DRIFT_MAX     0.005
+/* Time stretch (WSOLA) between the FIFO and the resampler, so a producer
+ * slower than real time keeps its pitch and plays without gaps. The stage
+ * emits output in hops of FEED_ST_HOP frames; hop k is the falling half of
+ * segment k-1 overlap-added to the rising half of segment k (periodic Hann
+ * windows of FEED_ST_N frames, which sum to 1 at half overlap). Segment k
+ * starts near a nominal input position that advances FEED_ST_HOP times the
+ * stretch rate per hop; the start is the offset within +-FEED_ST_SEARCH
+ * whose first half best matches, by normalized cross-correlation, the
+ * input that continues segment k-1, so the waveform runs on in phase.
+ * While disengaged segment k starts where segment k-1 continues, which is
+ * the input copied unchanged; the stage then copies frame by frame and adds
+ * no latency.
+ * Engagement: the measured producer speed below FEED_ST_ENGAGE engages the
+ * stretch, above FEED_ST_RELEASE releases it. Engaged, the stretch rate
+ * (input frames per output frame) is the producer speed plus FEED_ST_KD
+ * times the smoothed depth error over the target, within [FEED_ST_FLOOR,
+ * FEED_ST_CEIL]: the speed estimate lags its 8 s window, and the depth
+ * term, which moves no pitch, holds the depth at the target meanwhile. Below the floor
+ * the depth falls and the underrun backstop leaves gaps. */
+#define FEED_ST_N          882            /* segment, 20 ms */
+#define FEED_ST_HOP        441            /* output frames per hop */
+#define FEED_ST_SEARCH     256            /* search span either side, frames */
+#define FEED_ST_RING       1024           /* stage ring, output frames */
+#define FEED_ST_LEAD       64             /* the stage is filled to at least this many frames */
+#define FEED_ST_ENGAGE     0.99
+#define FEED_ST_RELEASE    0.995
+#define FEED_ST_FLOOR      0.75
+#define FEED_ST_KD         1.0
+#define FEED_ST_QUIET      64.0           /* splice-quality instrument: continuations below this RMS (channel sum) are not scored */
+#define FEED_ST_CEIL       1.05           /* engaged, a depth over the target is drained by compressing up to this rate */
+/* Trim freeze: below this measured producer speed the depth trim is 0 (the
+ * stretch owns the depth), so a slow producer never moves the pitch. */
+#define FEED_TRIM_SPEED    0.995
 /* Test tone (PsyX_SPUFeed_SetTone): amplitude of the sine that replaces
  * every pushed frame. */
 #define FEED_TONE_AMP      12000.0
@@ -223,11 +262,24 @@ struct Feed {
 	unsigned long long sp_slips = 0;      /* host slip periods at the last sample */
 	uint32_t  slip_guard = 0;             /* wakes left in which slips are discarded */
 	double    speed_x0 = 0.0, drift_x0 = 0.0; /* device frame each window starts at */
+	/* Drift fit since the last refit: running means and (co)variances of
+	 * x and t, relative to their values at the refit. */
+	double    df_n = 0.0, df_mx = 0.0, df_my = 0.0, df_cxx = 0.0, df_cxy = 0.0, df_t0 = 0.0;
 	uint32_t  fit_wakes = 0;
 	double    drift = 1.0;   /* producer-time frames per device frame */
 	double    speed = 1.0;   /* producer frames pushed per real-time frame */
 	uint64_t  drift_fits = 0, drift_refits = 0;
 	double    slips_used = 0.0, slips_dropped = 0.0; /* behind periods counted, and discarded */
+	/* Stretch stage: output frames for the resampler, and the segment
+	 * state in input frames relative to the FIFO's tail. */
+	int16_t   st_ring[FEED_ST_RING * 2] = {};
+	uint32_t  st_head = 0, st_tail = 0, st_n = 0;
+	double    st_prev = -FEED_ST_HOP;   /* start of the last segment (fractional while engaged); its continuation is st_prev + FEED_ST_HOP */
+	double    st_nominal = 0.0;         /* nominal start of the last segment */
+	int       st_on = 0;                /* the stretch is engaged */
+	double    st_rate = 1.0;            /* input frames per output frame while engaged */
+	uint64_t  st_hops = 0, st_engages = 0;
+	uint32_t  st_corr_hist[101] = {};   /* best normalized correlation per stretched hop, 0.01 bins */
 	double    tone_hz = 0.0;           /* test tone replacing every pushed frame, 0 = off */
 	double    tone_phase = 0.0;        /* its phase at the next pushed frame, radians */
 	int       overflowing = 0;
@@ -365,10 +417,12 @@ void log_periodic(void)
 	log_event("tick");
 }
 
-/** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_SPEED_WIN again. */
+/** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_DRIFT_SPAN. */
 void refit_drift(void)
 {
 	g_feed.drift_x0 = (double)g_feed.consumed;
+	g_feed.df_t0 = g_feed.cum_t;
+	g_feed.df_n = g_feed.df_mx = g_feed.df_my = g_feed.df_cxx = g_feed.df_cxy = 0.0;
 	g_feed.drift_refits++;
 }
 
@@ -452,6 +506,16 @@ void update_speed(void)
 		g_feed.ring_tail = (g_feed.ring_tail + 1) % FEED_SPEED_RING;
 		g_feed.ring_n--;
 	}
+	{
+		/* Welford update of the drift fit over every sample since the refit. */
+		const double dx = x - g_feed.drift_x0, dy = g_feed.cum_t - g_feed.df_t0;
+		g_feed.df_n += 1.0;
+		const double ex = dx - g_feed.df_mx, ey = dy - g_feed.df_my;
+		g_feed.df_mx += ex / g_feed.df_n;
+		g_feed.df_my += ey / g_feed.df_n;
+		g_feed.df_cxx += ex * (dx - g_feed.df_mx);
+		g_feed.df_cxy += ex * (dy - g_feed.df_my);
+	}
 	const uint32_t k = (g_feed.ring_tail + g_feed.ring_n++) % FEED_SPEED_RING;
 	g_feed.ring_x[k] = x;
 	g_feed.ring_p[k] = g_feed.cum_p;
@@ -467,9 +531,9 @@ void update_speed(void)
 	if (x - g_feed.speed_x0 >= FEED_SPEED_WIN && ring_slope(g_feed.ring_t, &st) && ring_slope(g_feed.ring_p, &sp)
 	    && st > 0.0)
 		g_feed.speed = sp / st;
-	if (x - g_feed.drift_x0 >= FEED_SPEED_WIN && ring_slope(g_feed.ring_t, &st))
+	if (x - g_feed.drift_x0 >= FEED_DRIFT_SPAN && g_feed.df_cxx > 0.0)
 	{
-		g_feed.drift = fmin(fmax(st, 1.0 - FEED_DRIFT_MAX), 1.0 + FEED_DRIFT_MAX);
+		g_feed.drift = fmin(fmax(g_feed.df_cxy / g_feed.df_cxx, 1.0 - FEED_DRIFT_MAX), 1.0 + FEED_DRIFT_MAX);
 		g_feed.drift_fits++;
 	}
 }
@@ -478,8 +542,12 @@ void update_speed(void)
  * @return The queued depth, output frames. */
 double queued_depth(void)
 {
-	return device_queued_data() + (g_feed.count - (double)g_feed.skip_in) / g_feed.ratio;
+	const double rem = (double)g_feed.count - (double)g_feed.skip_in - (g_feed.st_prev + FEED_ST_HOP);
+	const double k = g_feed.st_on ? 1.0 / g_feed.st_rate : 1.0;
+	return device_queued_data() + (g_feed.st_n + (rem > 0.0 ? rem * k : 0.0)) / g_feed.ratio;
 }
+
+void st_restart(void);
 
 /** @brief Fade one frame after a cut in from the held dropped frames while the fade lasts.
  * @param f The frame (L, R), rewritten in place. */
@@ -513,6 +581,7 @@ void fifo_append(const int16_t* f)
 		g_feed.tail = (g_feed.tail + 1) % FEED_FIFO_FRAMES;
 		g_feed.count--;
 		g_feed.overflow++;
+		st_restart();
 		g_feed.ph[g_feed.phase].overflow++;
 		if (!g_feed.overflowing)
 		{
@@ -550,6 +619,7 @@ void drop_input(uint32_t n)
 	g_feed.tail = (g_feed.tail + now) % FEED_FIFO_FRAMES;
 	g_feed.count -= now;
 	g_feed.discarded += now;
+	st_restart();
 	g_feed.skip_in = n - now;
 	for (uint32_t i = 0; !g_feed.skip_in && i < g_feed.count && g_feed.fade_pos < g_feed.fade_n; i++)
 		fade_in(g_feed.fifo + ((g_feed.tail + i) % FEED_FIFO_FRAMES) * 2);
@@ -567,13 +637,177 @@ void drop_surplus(double surplus, const char* ev)
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 }
 
+/** @brief The input frame `i` past the FIFO's tail, channel `c`. */
+inline double in_at(int i, int c)
+{
+	return g_feed.fifo[((g_feed.tail + (uint32_t)i) % FEED_FIFO_FRAMES) * 2 + c];
+}
+
+/** @brief The input at fractional position `x` past the FIFO's tail, channel `c`, linearly interpolated. */
+inline double in_at_f(double x, int c)
+{
+	const double fl = floor(x);
+	const double f = x - fl;
+	const int i = (int)fl;
+	return f > 0.0 ? (1.0 - f) * in_at(i, c) + f * in_at(i + 1, c) : in_at(i, c);
+}
+
+/** @brief Release `r` input frames from the FIFO's tail (consumed by the stage) and move the segment state with it. */
+void st_release(int r)
+{
+	if (r <= 0) return;
+	if ((uint32_t)r > g_feed.count) r = (int)g_feed.count;
+	g_feed.tail = (g_feed.tail + (uint32_t)r) % FEED_FIFO_FRAMES;
+	g_feed.count -= (uint32_t)r;
+	g_feed.taken += (uint64_t)r;
+	g_feed.st_prev -= r;
+	g_feed.st_nominal -= r;
+}
+
+/** @brief Restart the segment state at the FIFO's tail (after a cut, an overflow or a hold's release): the next output copies from the tail. */
+void st_restart(void)
+{
+	g_feed.st_prev = -FEED_ST_HOP;
+	g_feed.st_nominal = (double)g_feed.st_prev;
+}
+
+/** @brief Append one frame to the stage ring.
+ * @param l Left.
+ * @param r Right. */
+void st_put(double l, double r)
+{
+	int16_t* d = g_feed.st_ring + g_feed.st_head * 2;
+	d[0] = (int16_t)lrint(fmin(fmax(l, -32768.0), 32767.0));
+	d[1] = (int16_t)lrint(fmin(fmax(r, -32768.0), 32767.0));
+	g_feed.st_head = (g_feed.st_head + 1) % FEED_ST_RING;
+	g_feed.st_n++;
+}
+
+/** @brief The segment start within +-FEED_ST_SEARCH of `nominal` whose first half best matches the continuation of the last segment, by normalized cross-correlation of the channel sum; coarse on every second lag and frame, refined by one lag, then to a fraction of a frame by a parabola through the scores at the best lag and its neighbours.
+ * @param nominal The nominal start, frames past the tail (>= FEED_ST_SEARCH).
+ * @param corr Receives the best normalized correlation, or -1 when the continuation is quieter than FEED_ST_QUIET RMS (no match to measure).
+ * @return The start, frames past the tail (fractional). */
+double st_search(int nominal, double* corr)
+{
+	static float ref[FEED_ST_HOP], win[2 * FEED_ST_SEARCH + FEED_ST_HOP];
+	const int L = FEED_ST_HOP, base = nominal - FEED_ST_SEARCH;
+	const double cont = g_feed.st_prev + FEED_ST_HOP;
+	for (int i = 0; i < L; i++)
+		ref[i] = (float)(in_at_f(cont + i, 0) + in_at_f(cont + i, 1));
+	for (int i = 0; i < 2 * FEED_ST_SEARCH + L; i++)
+		win[i] = (float)(in_at(base + i, 0) + in_at(base + i, 1));
+	auto score = [&](int off, int step, double* norm) {
+		double xy = 0.0, yy = 0.0, xx = 0.0;
+		for (int i = 0; i < L; i += step)
+		{
+			xy += (double)ref[i] * win[off + i];
+			yy += (double)win[off + i] * win[off + i];
+			xx += (double)ref[i] * ref[i];
+		}
+		*norm = (xx > 0.0 && yy > 0.0) ? xy / sqrt(xx * yy) : 0.0;
+		return yy > 0.0 ? xy / sqrt(yy) : 0.0;
+	};
+	int best = FEED_ST_SEARCH;
+	double bs = -1e300, n = 0.0;
+	for (int off = 0; off <= 2 * FEED_ST_SEARCH; off += 2)
+	{
+		const double v = score(off, 2, &n);
+		if (v > bs) { bs = v; best = off; }
+	}
+	const int c0 = best;
+	double v[3] = {}, nv[3] = {};
+	int ok[3] = {};
+	bs = -1e300;
+	for (int d = -1; d <= 1; d++)
+	{
+		const int off = c0 + d;
+		if (off < 0 || off > 2 * FEED_ST_SEARCH) continue;
+		v[d + 1] = score(off, 1, &nv[d + 1]);
+		ok[d + 1] = 1;
+		if (v[d + 1] > bs) { bs = v[d + 1]; best = off; }
+	}
+	double xx = 0.0;
+	for (int i = 0; i < L; i++) xx += (double)ref[i] * ref[i];
+	*corr = xx >= FEED_ST_QUIET * FEED_ST_QUIET * L ? nv[best - c0 + 1] : -1.0;
+	double frac = 0.0;
+	const int k = best - c0 + 1;
+	if (k == 1 && ok[0] && ok[2])
+	{
+		const double den = v[0] - 2.0 * v[1] + v[2];
+		if (den < 0.0) frac = fmin(fmax(0.5 * (v[0] - v[2]) / den, -0.5), 0.5);
+	}
+	return base + best + frac;
+}
+
+/** @brief Fill the stage ring to FEED_ST_LEAD frames: copy input frames unchanged while disengaged, or emit stretched hops while engaged, as far as the FIFO holds the input each needs. */
+void st_fill(void)
+{
+	while (g_feed.st_n < FEED_ST_LEAD)
+	{
+		const double cont = g_feed.st_prev + FEED_ST_HOP;   /* the input that continues the last segment */
+		if (!g_feed.st_on)
+		{
+			const int avail = (int)g_feed.count - (int)g_feed.skip_in - (int)cont;
+			int k = FEED_ST_LEAD - (int)g_feed.st_n;
+			if (k > avail) k = avail;
+			if (k <= 0) return;
+			for (int i = 0; i < k; i++)
+				st_put(in_at((int)cont + i, 0), in_at((int)cont + i, 1));
+			g_feed.st_prev += k;
+			g_feed.st_nominal = g_feed.st_prev;
+			st_release((int)(g_feed.st_prev + FEED_ST_HOP));
+			continue;
+		}
+		const double nominal = fmax(g_feed.st_nominal + FEED_ST_HOP * g_feed.st_rate, (double)FEED_ST_SEARCH);
+		const int nom = (int)lrint(nominal);
+		const int need = (int)ceil(fmax(nom + FEED_ST_SEARCH + FEED_ST_HOP, cont + FEED_ST_HOP)) + 2;
+		if ((int)g_feed.count - (int)g_feed.skip_in < need) return;
+		double corr = 0.0;
+		const double cur = st_search(nom, &corr);
+		for (int i = 0; i < FEED_ST_HOP; i++)
+		{
+			const double w = 0.5 - 0.5 * cos(FEED_TWO_PI * i / FEED_ST_N);   /* rising half; the falling half is 1 - w */
+			st_put((1.0 - w) * in_at_f(cont + i, 0) + w * in_at_f(cur + i, 0),
+			       (1.0 - w) * in_at_f(cont + i, 1) + w * in_at_f(cur + i, 1));
+		}
+		g_feed.st_hops++;
+		if (corr >= 0.0)
+			g_feed.st_corr_hist[(int)lrint(fmin(corr, 1.0) * 100.0)]++;
+		g_feed.st_prev = cur;
+		g_feed.st_nominal = nominal;
+		const double keep = fmin(cur + FEED_ST_HOP, nominal + FEED_ST_HOP * FEED_ST_FLOOR - FEED_ST_SEARCH);
+		st_release((int)floor(keep));
+	}
+}
+
+/** @brief Engage or release the stretch from the measured producer speed, and set the engaged stretch rate from the speed and the smoothed depth error. */
+void st_control(void)
+{
+	if (!g_feed.st_on && g_feed.speed < FEED_ST_ENGAGE)
+	{
+		g_feed.st_on = 1;
+		g_feed.st_engages++;
+		log_event("stretch");
+	}
+	else if (g_feed.st_on && g_feed.speed > FEED_ST_RELEASE)
+	{
+		g_feed.st_on = 0;
+		g_feed.st_prev = floor(g_feed.st_prev + 0.5);   /* the copy resumes on a whole frame */
+		g_feed.st_nominal = g_feed.st_prev;
+		log_event("stretch-end");
+	}
+	const double e = g_feed.playing ? (g_feed.depth_s - g_feed.target) / g_feed.target : 0.0;
+	g_feed.st_rate = fmin(fmax(g_feed.speed + FEED_ST_KD * e, FEED_ST_FLOOR), FEED_ST_CEIL);
+}
+
 /** @brief One output frame from the FIFO at the current ratio (4-point cubic Hermite); 0 when fewer than three frames are queued. */
 int resample_frame(int16_t* out)
 {
-	if (g_feed.count < 3) return 0;
-	const uint32_t cap = FEED_FIFO_FRAMES;
-	const int16_t* f = g_feed.fifo;
-	const uint32_t i0 = g_feed.tail, i1 = (i0 + 1) % cap, i2 = (i0 + 2) % cap;
+	if (g_feed.st_n < 3) st_fill();
+	if (g_feed.st_n < 3) return 0;
+	const uint32_t cap = FEED_ST_RING;
+	const int16_t* f = g_feed.st_ring;
+	const uint32_t i0 = g_feed.st_tail, i1 = (i0 + 1) % cap, i2 = (i0 + 2) % cap;
 	const double t = g_feed.pos;
 	for (int c = 0; c < 2; c++)
 	{
@@ -588,14 +822,14 @@ int resample_frame(int16_t* out)
 		out[c] = (int16_t)lrint(v);
 	}
 	g_feed.pos += g_feed.ratio;
-	while (g_feed.pos >= 1.0 && g_feed.count > 0)
+	while (g_feed.pos >= 1.0 && g_feed.st_n > 0)
 	{
-		g_feed.prev[0] = f[g_feed.tail * 2 + 0];
-		g_feed.prev[1] = f[g_feed.tail * 2 + 1];
-		g_feed.tail = (g_feed.tail + 1) % cap;
-		g_feed.count--;
-		g_feed.taken++;
+		g_feed.prev[0] = f[g_feed.st_tail * 2 + 0];
+		g_feed.prev[1] = f[g_feed.st_tail * 2 + 1];
+		g_feed.st_tail = (g_feed.st_tail + 1) % cap;
+		g_feed.st_n--;
 		g_feed.pos -= 1.0;
+		if (g_feed.st_n < 3) st_fill();
 	}
 	return 1;
 }
@@ -632,7 +866,9 @@ void update_ratio(double depth, double top)
 	const double mag = fabs(e) - g_feed.deadband;
 	const double e_db = mag > 0.0 ? copysign(mag, e) / g_feed.target : 0.0;
 	g_feed.integ = clampd(g_feed.integ + FEED_KI * e_db * dt / FEED_RATE, FEED_TRIM_MAX);
-	const double trim = clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
+	if (g_feed.speed < FEED_TRIM_SPEED)
+		g_feed.integ = 0.0;
+	const double trim = g_feed.speed < FEED_TRIM_SPEED ? 0.0 : clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
 	const double want = g_feed.rate * (1.0 + trim);
 	const double step = FEED_SLEW * g_feed.ratio * dt / FEED_RATE;
 	g_feed.ratio += clampd(want - g_feed.ratio, step);
@@ -907,6 +1143,7 @@ void consume(void)
 		reclaim_al();
 	update_speed();
 	apply_requests();
+	st_control();
 	refill();
 	note_pitch();
 	log_periodic();
@@ -1089,6 +1326,8 @@ extern "C" void PsyX_SPUFeed_SetHold(int on)
 			g_feed.count = 0;
 			g_feed.tail = g_feed.head;
 			g_feed.pos = 0.0;
+			g_feed.st_n = g_feed.st_head = g_feed.st_tail = 0;
+			st_restart();
 			g_feed.skip_in = 0;
 			g_feed.fade_n = g_feed.fade_pos = 0;
 		}
@@ -1201,6 +1440,20 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 	out->silence_out = g_feed.silence_out;
 	out->out_hash = g_feed.out_hash;
 	out->tap_frames = g_feed.tap_frames;
+	out->st_hops = g_feed.st_hops;
+	out->st_engages = g_feed.st_engages;
+	out->st_on = g_feed.st_on;
+	{
+		uint64_t n = 0, acc = 0;
+		for (int i = 0; i <= 100; i++) n += g_feed.st_corr_hist[i];
+		out->st_corr_p01 = out->st_corr_p50 = -1.0;
+		for (int i = 0; i <= 100 && n; i++)
+		{
+			acc += g_feed.st_corr_hist[i];
+			if (out->st_corr_p01 < 0.0 && acc >= (uint64_t)ceil(0.01 * n)) out->st_corr_p01 = i / 100.0;
+			if (out->st_corr_p50 < 0.0 && acc >= (uint64_t)ceil(0.50 * n)) out->st_corr_p50 = i / 100.0;
+		}
+	}
 	out->drift = g_feed.drift;
 	out->speed = g_feed.speed;
 	out->drift_fits = g_feed.drift_fits;

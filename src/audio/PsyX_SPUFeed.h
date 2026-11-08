@@ -71,6 +71,12 @@ typedef struct PsyX_SPUFeed_Stats {
 	unsigned long long drift_refits;/* drift window restarts */
 	double slips_used;              /* behind periods counted as producer time */
 	double slips_dropped;           /* behind periods discarded (held, or at a release) */
+	/* Time stretch. */
+	unsigned long long st_hops;     /* stretched hops emitted */
+	unsigned long long st_engages;  /* engagements */
+	int st_on;                      /* engaged now */
+	double st_corr_p01;             /* 1st percentile of the best normalized correlation per hop with signal (-1 without hops) */
+	double st_corr_p50;             /* its median */
 } PsyX_SPUFeed_Stats;
 
 /* Create the feed's mutex and FIFO. A host that opens the device on another
