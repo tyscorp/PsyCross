@@ -148,7 +148,12 @@
  * the input copied unchanged; the stage then copies frame by frame and adds
  * no latency.
  * Engagement: the measured producer speed below FEED_ST_ENGAGE engages the
- * stretch, above FEED_ST_RELEASE releases it. Engaged, the stretch rate
+ * stretch, above FEED_ST_RELEASE releases it; since the speed lags its 8 s
+ * window, a host slip, or a deadline lag over FEED_ST_LAG periods (a slip
+ * on its way: the depth has already lost those frames), within
+ * FEED_ST_SLIP_RECENT while the smoothed depth
+ * is below the target also engages it, before the depth runs out, and the
+ * release also waits until no slip lies inside the speed's window. Engaged, the stretch rate
  * (input frames per output frame) is the producer speed plus FEED_ST_KD
  * times the smoothed depth error over the target, within [FEED_ST_FLOOR,
  * FEED_ST_CEIL]: the speed estimate lags its 8 s window, and the depth
@@ -163,6 +168,8 @@
 #define FEED_ST_RELEASE    0.995
 #define FEED_ST_FLOOR      0.75
 #define FEED_ST_KD         1.0
+#define FEED_ST_LAG         3.0           /* sim periods the host's deadline lags (under the slip clamp's 4) that count as a slip for engagement */
+#define FEED_ST_SLIP_RECENT (FEED_RATE * 2.0) /* a slip this recent with the depth below its deadband engages at once */
 #define FEED_ST_QUIET      64.0           /* splice-quality instrument: continuations below this RMS (channel sum) are not scored */
 #define FEED_ST_CEIL       1.05           /* engaged, a depth over the target is drained by compressing up to this rate */
 /* Trim freeze: below this measured producer speed the depth trim is 0 (the
@@ -279,6 +286,7 @@ struct Feed {
 	double    st_prev = -FEED_ST_HOP;   /* start of the last segment (fractional while engaged); its continuation is st_prev + FEED_ST_HOP */
 	double    st_nominal = 0.0;         /* nominal start of the last segment */
 	int       st_on = 0;                /* the stretch is engaged */
+	double    st_slip_x = -1e18;        /* consumed frames at the host's last slip or lag over FEED_ST_LAG */
 	double    st_rate = 1.0;            /* input frames per output frame while engaged */
 	uint64_t  st_hops = 0, st_engages = 0;
 	uint32_t  st_corr_hist[101] = {};   /* best normalized correlation per stretched hop, 0.01 bins */
@@ -495,6 +503,8 @@ void update_speed(void)
 	g_feed.slips_used += dslip;
 	if (slipped)
 		refit_drift();
+	if (slipped || behind - (double)slips > FEED_ST_LAG)
+		g_feed.st_slip_x = (double)g_feed.consumed;
 	g_feed.cum_p += (double)dpush / g_feed.nominal;
 	g_feed.cum_t += ((double)dpush + dslip * FEED_SLIP_FRAMES) / g_feed.nominal;
 	const double x = (double)g_feed.consumed;
@@ -784,13 +794,15 @@ void st_fill(void)
 /** @brief Engage or release the stretch from the measured producer speed, and set the engaged stretch rate from the speed and the smoothed depth error. */
 void st_control(void)
 {
-	if (!g_feed.st_on && g_feed.speed < FEED_ST_ENGAGE)
+	const double since_slip = (double)g_feed.consumed - g_feed.st_slip_x;
+	const int slow_now = since_slip < FEED_ST_SLIP_RECENT && g_feed.depth_s < g_feed.target;
+	if (!g_feed.st_on && (g_feed.speed < FEED_ST_ENGAGE || slow_now))
 	{
 		g_feed.st_on = 1;
 		g_feed.st_engages++;
 		log_event("stretch");
 	}
-	else if (g_feed.st_on && g_feed.speed > FEED_ST_RELEASE)
+	else if (g_feed.st_on && g_feed.speed > FEED_ST_RELEASE && since_slip > FEED_SPEED_WIN)
 	{
 		g_feed.st_on = 0;
 		g_feed.st_prev = floor(g_feed.st_prev + 0.5);   /* the copy resumes on a whole frame */
