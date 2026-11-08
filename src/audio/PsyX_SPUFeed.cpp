@@ -33,17 +33,18 @@
 /* Wakes per VBL rounded up (16.7 ms / 5 ms): the window over which the
  * latency bound takes the depth's top. */
 #define FEED_TOP_WAKES     4
-/* Ratio controller. Every move of the ratio is a pitch change, so the ratio
- * follows the producer/device rate and leaves the depth alone while it stays
- * near the target; the depth is corrected only past a deadband.
+/* Ratio controller. Every move of the ratio is a pitch change. On the PSX
+ * the SPU plays at 44.1 kHz whatever the game's load, so the ratio is fixed
+ * by the tick scale and the device's drift and never follows the
+ * producer's speed:
  *
- * Rate: the slope of a linear fit of frames pushed against frames the device
- * consumed, exponentially weighted with time constant FEED_RATE_TAU of device
- * time (an equal-weight fit while the window is younger than that); the
- * window restarts at a hold's release and at a nominal-rate change, and the
- * slope replaces the nominal rate once the window spans FEED_RATE_MIN_SPAN.
- * A fit over the whole window averages out the producer's bursts, which move
- * the pushed count by up to a stall's catch-up at any one instant.
+ *   ratio = nominal * drift * (1 + trim)
+ *
+ * nominal is the tick scale, drift the measured producer-time frames per
+ * device frame (update_speed), and trim a depth correction limited to
+ * FEED_TRIM_MAX (3.5 cents). A producer slower than real time therefore
+ * plays at its pitch and the depth falls: the underrun backstop (starve)
+ * plays silence and restarts data at the target, a gap with the pitch held.
  *
  * Depth: frames of data queued at the device plus the FIFO in output frames;
  * queued silence never counts. Data starts behind the queued silence once
@@ -54,37 +55,23 @@
  * FEED_DEADBAND, which spans the sawtooth the depth runs between a device
  * period's consumption and a VBL's push; past it the error trims the ratio
  * proportionally (FEED_KP) and through an integral (FEED_KI per device
- * second), the sum and the integral each limited to FEED_TRIM_MAX (3.5
- * cents).
+ * second), the sum and the integral each limited to FEED_TRIM_MAX.
  *
- * Rescue: a smoothed depth more than FEED_RESCUE_BAND past the deadband (a
- * rate the fit has not caught yet, such as a device several percent off the
- * producer) adds a trim proportional to the depth error (FEED_KR), limited
- * to FEED_TRIM_RESCUE, until the depth is back at the target, so the FIFO
- * neither underruns nor grows without bound and the burst margin below the
- * target is restored.
- *
- * Slew: the ratio moves toward rate * (1 + trim) by at most FEED_SLEW of
- * itself per device second (1.7 cents), FEED_SLEW_RESCUE while the rescue
- * trim is active. While no
- * data plays the ratio is set directly; it is then inaudible.
+ * Slew: the ratio moves toward its target by at most FEED_SLEW of itself
+ * per device second (1.7 cents), so a refit drift or a trim moves the pitch
+ * slowly. While no data plays the ratio is set directly; it is then
+ * inaudible.
  *
  * Nominal-rate change (step_nominal): the producer's speed steps (the host
- * runs its guest faster or slower), so the ratio and the rate estimate step
- * with it by the new/old factor at once; the controller above only tracks
- * drift and cannot follow a step within its slew. Below nominal 1 one VBL's
+ * runs its guest faster or slower), so the ratio steps with it by the
+ * new/old factor at once. Below nominal 1 one VBL's
  * push is 737/nominal output frames: the deadband grows by the push's
  * excess over 737 frames and the target by twice that, so the depth's low
  * edge keeps the push gap covered; at or above 1 both keep their values.
  * A depth the step leaves over the new target is dropped.
  * Any depth more than one catch-up burst over the target is dropped
  * (bound_latency). A drop cuts frames out at the resampler's read position
- * and crossfades the cut (drop_input).
- *
- * Measured on the synthetic device below (drift 0, +-0.5% and +-2.4%) over
- * 150 s runs. */
-#define FEED_RATE_TAU      (FEED_RATE * 10.0)
-#define FEED_RATE_MIN_SPAN (FEED_RATE * 1.0)
+ * and crossfades the cut (drop_input). */
 #define FEED_DEPTH_TAU     (FEED_RATE * 0.25)
 #define FEED_DEADBAND      (FEED_PERIOD + 737)
 #define FEED_VBL_FRAMES    737            /* frames of one guest VBL at nominal rate 1 */
@@ -92,16 +79,12 @@
 #define FEED_KP            0.02
 #define FEED_KI            0.0005
 #define FEED_TRIM_MAX      0.002
-#define FEED_RESCUE_BAND   256
-#define FEED_KR            0.1
-#define FEED_TRIM_RESCUE   0.02
 #define FEED_SLEW          0.001
-#define FEED_SLEW_RESCUE   0.05
 /* Latency bound: a smoothed depth more than one catch-up burst over the
- * target is a lag the controller would drain only at its rescue trim (a
- * rate estimate still weighted by a slow stretch the producer has left);
- * the depth over the target is dropped from the oldest frames at once and
- * the rate fit restarts, so the depth stays within target + deadband +
+ * target is a surplus the bounded trim would take minutes to drain (a
+ * producer catching up after a slow stretch, a device faster than the
+ * drift clamp); the depth over the target is dropped from the oldest frames
+ * at once, so the depth stays within target + deadband +
  * one burst (the deadband covers the sawtooth above the smoothed depth and
  * the smoothing's lag behind a growing depth).
  * Cut: the frames after it fade in from the first dropped frames over
@@ -113,13 +96,16 @@
 #define FEED_PITCH_SPAN    400.0
 #define FEED_PITCH_BINS    16000
 /* Producer speed and drift. The host's slip clamp discards whole sim
- * periods of wall time a slow producer could not keep up with; each slipped
- * period is FEED_SLIP_FRAMES producer frames not pushed (737.14 at every
- * tick scale, since the sim period is scaled). At every consumer wake the
- * feed samples three cumulative counts: frames the device consumed (x),
- * frames pushed divided by the tick scale in force (p), and that plus the
- * slipped frames divided by the tick scale (t). Over the last
- * FEED_SPEED_WIN of device time:
+ * periods of wall time a slow producer could not keep up with, and between
+ * slips its deadline lags real time by up to the clamp's 4 periods; the
+ * host publishes the sum, the periods the producer is behind real time
+ * (PsyX_SPUFeed_NoteSimLag). Each such period is FEED_SLIP_FRAMES producer
+ * frames not pushed (737.14 at every tick scale, since the sim period is
+ * scaled). At every consumer wake the feed samples three cumulative counts:
+ * frames the device consumed (x), frames pushed divided by the tick scale
+ * in force (p), and that plus the behind frames divided by the tick scale
+ * (t), which runs continuous with real time. Over the last FEED_SPEED_WIN
+ * of device time:
  *   drift = the least-squares slope of t against x: producer-time frames
  *           per device frame (1 / (1 + the device's drift against the
  *           host clock));
@@ -128,11 +114,13 @@
  * FEED_SPEED_WIN spans the interval between slip lumps (at least 4
  * periods each, every 4 / (1/s - 1) VBLs at speed s): 6.6 s at 0.99x,
  * 3.3 s at 0.98x. The drift window restarts at a hold edge, an underrun, a
- * drop and a tick-scale step and the prior drift is kept until the window
- * spans FEED_SPEED_WIN again; the speed window restarts at a hold edge.
- * Slips the host counts while held, and in the FEED_SLIP_GUARD wakes after
- * a release, are discarded. The drift is clamped to +-FEED_DRIFT_MAX. Both
- * fits are refreshed every FEED_FIT_EVERY wakes. */
+ * drop, a tick-scale step and a slip, and the prior drift is kept until
+ * the window spans FEED_SPEED_WIN again, so the drift is measured while
+ * the producer keeps up and held through a slow stretch; the speed window
+ * restarts at a hold edge.
+ * Behind periods the host counts while held, and in the FEED_SLIP_GUARD
+ * wakes after a release, are discarded. The drift is clamped to
+ * +-FEED_DRIFT_MAX. Both fits are refreshed every FEED_FIT_EVERY wakes. */
 #define FEED_SLIP_FRAMES   (44100.0 * 37609.0 / 2250000.0)
 #define FEED_SPEED_WIN     (FEED_RATE * 8.0)
 #define FEED_SPEED_RING    4096
@@ -156,7 +144,7 @@ struct Feed {
 	int16_t   prev[2] = {0, 0};
 
 	double    ratio = 1.0;   /* input frames per output frame */
-	double    rate = 1.0;    /* producer/device rate estimate */
+	double    rate = 1.0;    /* nominal * drift: the ratio without its trim */
 	double    nominal = 1.0; /* the producer's nominal rate (the host's speed) */
 	int       target = FEED_TARGET;     /* depth target at the nominal rate, output frames */
 	int       deadband = FEED_DEADBAND; /* depth deadband at the nominal rate, output frames */
@@ -166,7 +154,6 @@ struct Feed {
 	int16_t   fade_src[FEED_FADE * 2] = {};
 	uint32_t  fade_n = 0;               /* dropped frames held for the fade */
 	uint32_t  fade_pos = 0;             /* frames after the cut faded in so far */
-	int       refit = 0;     /* the rate fit restarted at a cut; its first slope also steps the ratio */
 	double    depth_s = 0.0; /* smoothed depth, output frames */
 	/* The depth near the top of the push sawtooth: the largest depth over
 	 * the consumer's wakes in the last VBL (FEED_TOP_WAKES), since the depth
@@ -176,12 +163,7 @@ struct Feed {
 	double    depth_top = 0.0;   /* the largest of top_ring, output frames */
 	double    depth_top_s = 0.0; /* depth_top smoothed like depth_s; the latency bound reads it */
 	double    integ = 0.0;   /* integral trim */
-	int       rescue = 0;    /* the rescue trim is active: the sign of the depth error that set it */
 	uint64_t  ctl_consumed = 0;  /* consumed frames at the last controller update */
-	/* Rate fit: frames pushed (y) against frames consumed (x) since the
-	 * window start, exponentially weighted means and (co)variances. */
-	double    fit_mx = 0.0, fit_my = 0.0, fit_cxx = 0.0, fit_cxy = 0.0, fit_span = 0.0, fit_x = 0.0;
-	int       fit_n = 0;
 	/* Producer-to-consumer requests. The producer writes them without
 	 * waiting for the consumer; the consumer applies them at its next wake
 	 * (apply_requests). */
@@ -190,6 +172,7 @@ struct Feed {
 	unsigned              hold_seen = 0;  /* the last edge the consumer applied */
 	std::atomic<double>   nominal_req{1.0};       /* the nominal rate the producer asked for */
 	std::atomic<unsigned long long> sim_slips{0}; /* the host's sim slip periods so far */
+	std::atomic<double>   sim_behind{0.0};        /* sim periods the producer is behind real time: slipped plus the deadline's lag */
 	int       playing = 0;   /* data (not silence) is being queued */
 
 	/* Device: an OpenAL streaming source, or the synthetic device. */
@@ -236,17 +219,18 @@ struct Feed {
 	uint32_t  ring_tail = 0, ring_n = 0;
 	double    cum_p = 0.0, cum_t = 0.0;   /* cumulative scaled pushed, and pushed plus slipped, frames */
 	uint64_t  sp_pushed = 0;              /* pushed at the last sample */
+	double    sp_behind = 0.0;            /* sim_behind at the last sample */
 	unsigned long long sp_slips = 0;      /* host slip periods at the last sample */
 	uint32_t  slip_guard = 0;             /* wakes left in which slips are discarded */
 	double    speed_x0 = 0.0, drift_x0 = 0.0; /* device frame each window starts at */
 	uint32_t  fit_wakes = 0;
 	double    drift = 1.0;   /* producer-time frames per device frame */
 	double    speed = 1.0;   /* producer frames pushed per real-time frame */
-	uint64_t  drift_fits = 0, drift_refits = 0, slips_used = 0, slips_dropped = 0;
+	uint64_t  drift_fits = 0, drift_refits = 0;
+	double    slips_used = 0.0, slips_dropped = 0.0; /* behind periods counted, and discarded */
 	double    tone_hz = 0.0;           /* test tone replacing every pushed frame, 0 = off */
 	double    tone_phase = 0.0;        /* its phase at the next pushed frame, radians */
 	int       overflowing = 0;
-	uint64_t  win_pushed0 = 0, win_consumed0 = 0;
 	int       depth_min = 1 << 30;
 	uint32_t  depth_hist[64] = {};     /* depth at a device period, 128-frame bins */
 	uint32_t  pitch_hist[FEED_PITCH_BINS] = {};
@@ -361,14 +345,15 @@ void log_event(const char* ev)
 	const double ms = (double)(SDL_GetTicksNS() - g_feed.log_t0) / 1e6;
 	fprintf(g_feed.log, "%10.3f %-9s tag=%d phase=%s hold=%d playing=%d pushed=%llu held=%llu taken=%llu "
 	        "overflow=%llu discarded=%llu fifo=%u dev=%d consumed=%llu data_out=%llu silence_out=%llu "
-	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f\n",
+	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f behind=%.3f\n",
 	        ms, ev, g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
 	        g_feed.hold.load(), g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
 	        (unsigned long long)g_feed.taken, (unsigned long long)g_feed.overflow,
 	        (unsigned long long)g_feed.discarded, g_feed.count, device_queued(),
 	        (unsigned long long)g_feed.consumed, (unsigned long long)g_feed.data_out,
 	        (unsigned long long)g_feed.silence_out, (unsigned long long)g_feed.underruns,
-	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load(), g_feed.drift, g_feed.speed, g_feed.nominal);
+	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load(), g_feed.drift, g_feed.speed, g_feed.nominal,
+	        g_feed.sim_behind.load(std::memory_order_relaxed));
 	fflush(g_feed.log);
 }
 
@@ -378,15 +363,6 @@ void log_periodic(void)
 	if (!g_feed.log || g_feed.consumed < g_feed.log_next) return;
 	g_feed.log_next = g_feed.consumed + FEED_RATE / 4;
 	log_event("tick");
-}
-
-/** @brief Restart the rate fit (after a hold or a nominal-rate change). */
-void reset_window(void)
-{
-	g_feed.win_pushed0 = g_feed.pushed;
-	g_feed.win_consumed0 = g_feed.consumed;
-	g_feed.fit_n = 0;
-	g_feed.fit_span = 0.0;
 }
 
 /** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_SPEED_WIN again. */
@@ -441,15 +417,18 @@ int ring_slope(const double* y, double* out)
  * after a release are dropped from the producer's time. */
 void update_speed(void)
 {
+	const double behind = g_feed.sim_behind.load(std::memory_order_relaxed);
+	double dslip = behind - g_feed.sp_behind;
+	g_feed.sp_behind = behind;
 	const unsigned long long slips = g_feed.sim_slips.load(std::memory_order_relaxed);
-	unsigned long long dslip = slips >= g_feed.sp_slips ? slips - g_feed.sp_slips : 0;
+	const int slipped = slips != g_feed.sp_slips;
 	g_feed.sp_slips = slips;
 	const uint64_t dpush = g_feed.pushed - g_feed.sp_pushed;
 	g_feed.sp_pushed = g_feed.pushed;
 	if (g_feed.hold.load(std::memory_order_relaxed) || g_feed.slip_guard)
 	{
 		g_feed.slips_dropped += dslip;
-		dslip = 0;
+		dslip = 0.0;
 		if (g_feed.slip_guard) g_feed.slip_guard--;
 		if (g_feed.hold.load(std::memory_order_relaxed))
 		{
@@ -458,8 +437,10 @@ void update_speed(void)
 		}
 	}
 	g_feed.slips_used += dslip;
+	if (slipped)
+		refit_drift();
 	g_feed.cum_p += (double)dpush / g_feed.nominal;
-	g_feed.cum_t += ((double)dpush + (double)dslip * FEED_SLIP_FRAMES) / g_feed.nominal;
+	g_feed.cum_t += ((double)dpush + dslip * FEED_SLIP_FRAMES) / g_feed.nominal;
 	const double x = (double)g_feed.consumed;
 	if (g_feed.ring_n)
 	{
@@ -586,59 +567,6 @@ void drop_surplus(double surplus, const char* ev)
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 }
 
-/** @brief Add the current frames pushed and consumed to the rate fit and take its slope as the producer/device rate once the window spans FEED_RATE_MIN_SPAN.
- *
- * Consumed frames include the silence the device plays while no data is
- * queued, so the fit measures the device's clock even while the producer
- * runs slower than it. A held producer pushes nothing the device plays, so
- * a hold keeps the window restarting instead of measuring. A sample is
- * added only when the device has consumed frames since the last one; its
- * weight is the device time since then. The first slope of a fit restarted
- * at a cut (restart_fit) steps the ratio by new/old with the estimate, so
- * the producer's rate after the cut is followed at once instead of at the
- * slew. */
-void update_rate(void)
-{
-	if (g_feed.hold)
-	{
-		reset_window();
-		return;
-	}
-	const double x = (double)(g_feed.consumed - g_feed.win_consumed0);
-	const double y = (double)(g_feed.pushed - g_feed.win_pushed0);
-	if (g_feed.fit_n == 0)
-	{
-		g_feed.fit_mx = x;
-		g_feed.fit_my = y;
-		g_feed.fit_cxx = g_feed.fit_cxy = 0.0;
-		g_feed.fit_x = x;
-		g_feed.fit_n = 1;
-		return;
-	}
-	const double dx = x - g_feed.fit_x;
-	if (dx <= 0.0) return;
-	g_feed.fit_x = x;
-	g_feed.fit_span += dx;
-	double a = 1.0 - exp(-dx / FEED_RATE_TAU);
-	if (a < dx / g_feed.fit_span) a = dx / g_feed.fit_span;
-	const double ex = x - g_feed.fit_mx, ey = y - g_feed.fit_my;
-	g_feed.fit_mx += a * ex;
-	g_feed.fit_my += a * ey;
-	g_feed.fit_cxx = (1.0 - a) * (g_feed.fit_cxx + a * ex * ex);
-	g_feed.fit_cxy = (1.0 - a) * (g_feed.fit_cxy + a * ex * ey);
-	g_feed.fit_n++;
-	if (g_feed.fit_span < FEED_RATE_MIN_SPAN || g_feed.fit_cxx <= 0.0) return;
-	double r = g_feed.fit_cxy / g_feed.fit_cxx;
-	if (r < 0.05) r = 0.05;
-	if (r > 8.0) r = 8.0;
-	if (g_feed.refit)
-	{
-		g_feed.ratio = fmin(fmax(g_feed.ratio * r / g_feed.rate, 0.05), 8.0);
-		g_feed.refit = 0;
-	}
-	g_feed.rate = r;
-}
-
 /** @brief One output frame from the FIFO at the current ratio (4-point cubic Hermite); 0 when fewer than three frames are queued. */
 int resample_frame(int16_t* out)
 {
@@ -681,16 +609,16 @@ double clampd(double v, double lim)
 	return v > lim ? lim : (v < -lim ? -lim : v);
 }
 
-/** @brief Set the resampling ratio: the rate estimate, trimmed by the smoothed depth's error past the deadband (and by the rescue trim far past it), approached at a limited slew; and smooth the top-of-sawtooth depth.
+/** @brief Set the resampling ratio: the tick scale times the drift, trimmed by the smoothed depth's error past the deadband within FEED_TRIM_MAX, approached at FEED_SLEW; and smooth the top-of-sawtooth depth.
  * @param depth Frames of data queued at the device plus the FIFO in output frames.
  * @param top The depth with the FIFO at its largest count since the last wake, output frames. */
 void update_ratio(double depth, double top)
 {
 	const double dt = (double)(g_feed.consumed - g_feed.ctl_consumed);
 	g_feed.ctl_consumed = g_feed.consumed;
+	g_feed.rate = g_feed.nominal * g_feed.drift;
 	if (!g_feed.playing)
 	{
-		g_feed.rescue = 0;
 		g_feed.ratio = g_feed.rate;
 		return;
 	}
@@ -704,39 +632,21 @@ void update_ratio(double depth, double top)
 	const double mag = fabs(e) - g_feed.deadband;
 	const double e_db = mag > 0.0 ? copysign(mag, e) / g_feed.target : 0.0;
 	g_feed.integ = clampd(g_feed.integ + FEED_KI * e_db * dt / FEED_RATE, FEED_TRIM_MAX);
-	double trim = clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
-	if (mag > FEED_RESCUE_BAND)
-		g_feed.rescue = e < 0.0 ? -1 : 1;
-	else if (g_feed.rescue * e <= 0.0)
-		g_feed.rescue = 0;
-	if (g_feed.rescue)
-		trim += clampd(FEED_KR * e / g_feed.target, FEED_TRIM_RESCUE);
+	const double trim = clampd(FEED_KP * e_db + g_feed.integ, FEED_TRIM_MAX);
 	const double want = g_feed.rate * (1.0 + trim);
-	const double step = (g_feed.rescue ? FEED_SLEW_RESCUE : FEED_SLEW) * g_feed.ratio * dt / FEED_RATE;
+	const double step = FEED_SLEW * g_feed.ratio * dt / FEED_RATE;
 	g_feed.ratio += clampd(want - g_feed.ratio, step);
 	if (g_feed.ratio < 0.05) g_feed.ratio = 0.05;
 	if (g_feed.ratio > 8.0) g_feed.ratio = 8.0;
 }
 
-/** @brief Restart the rate fit after a cut so it measures only the producer after it, and step the ratio with the fit's first slope.
- *
- * A fit still collecting since an earlier cut already excludes what came
- * before it and is kept. */
-void restart_fit(void)
-{
-	reset_window();
-	g_feed.refit = 1;
-}
-
-/** @brief Drop the depth over the target once the smoothed top-of-sawtooth depth is more than one catch-up burst over it, and restart the rate fit and the depth trim.
+/** @brief Drop the depth over the target once the smoothed top-of-sawtooth depth is more than one catch-up burst over it, and restart the depth trim.
  *
  * The test and the cut read the depth's top over the last VBL of wakes
  * (depth_top), near the depth right after a push, not the wake-grid
- * sample, which sits about half a push lower on average. Such a depth outlasts the controller's correction (the rescue trim drains
- * at most 2% of the device's rate) and is the lag of a rate estimate still
- * weighted by a slower producer; the fit restarts so it measures only the
- * producer after the cut. A cut still owed by the next pushes defers the
- * test. */
+ * sample, which sits about half a push lower on average. Such a depth
+ * outlasts the trim, which drains at most FEED_TRIM_MAX of the device's
+ * rate. A cut still owed by the next pushes defers the test. */
 void bound_latency(void)
 {
 	if (!g_feed.playing || g_feed.skip_in || g_feed.depth_top_s <= g_feed.target + FEED_BURST)
@@ -746,9 +656,6 @@ void bound_latency(void)
 		return;
 	drop_surplus(surplus, "lag-drop");
 	g_feed.integ = 0.0;
-	g_feed.rescue = 0;
-	if (!g_feed.refit)
-		restart_fit();
 }
 
 /** @brief Fold `n` resampled frames of s_fill into the output hash (FNV-1a over the bytes). */
@@ -921,7 +828,7 @@ void sim_advance(double to)
 	}
 }
 
-/** @brief Step the producer's nominal rate to `rate`: rescale the rate estimate and the ratio by new/old, size the target for the new push spacing, and drop the depth's surplus over the new target.
+/** @brief Step the producer's nominal rate to `rate`: rescale the ratio by new/old, size the target for the new push spacing, and drop the depth's surplus over the new target.
  *
  * The measured drift carries over; the ratio steps with the producer (a
  * pitch step, the waveform continuous at the resampler's position). The
@@ -939,16 +846,13 @@ void step_nominal(double rate)
 {
 	const double k = rate / g_feed.nominal;
 	g_feed.nominal = rate;
-	g_feed.rate = fmin(fmax(g_feed.rate * k, 0.05), 8.0);
+	g_feed.rate = g_feed.nominal * g_feed.drift;
 	g_feed.ratio = fmin(fmax(g_feed.ratio * k, 0.05), 8.0);
 	const int excess = rate < 1.0 ? (int)ceil(FEED_VBL_FRAMES / rate) - FEED_VBL_FRAMES : 0;
 	g_feed.target = FEED_TARGET + FEED_EXCESS_MUL * excess;
 	g_feed.deadband = FEED_DEADBAND + excess;
 	g_feed.integ = 0.0;
-	g_feed.rescue = 0;
 	g_feed.skip_in = 0;
-	g_feed.refit = 0;
-	reset_window();
 	refit_drift();
 	if (!g_feed.open && !g_feed.sim)
 		return;
@@ -960,7 +864,7 @@ void step_nominal(double rate)
 	refill();
 }
 
-/** @brief Apply the producer's requests: a hold edge (stop data, restart the depth trim and, at a release, the rate fit and the synthetic device's start stall) and a nominal-rate change (step_nominal).
+/** @brief Apply the producer's requests: a hold edge (stop data, restart the depth trim, the speed and drift windows and, at a release, the slip guard and the synthetic device's start stall) and a nominal-rate change (step_nominal).
  *
  * Runs on the consumer at its wake, under the feed's mutex. The FIFO side
  * of a release (the frames from before the hold are discarded) is done by
@@ -980,7 +884,6 @@ void apply_requests(void)
 		if (!on)
 		{
 			g_feed.slip_guard = FEED_SLIP_GUARD;
-			reset_window();
 			if (g_feed.sim && g_feed.sim_start_stall > 0.0)
 			{
 				g_feed.sim_dev_next = g_feed.sim_now + g_feed.sim_start_stall;
@@ -994,7 +897,7 @@ void apply_requests(void)
 		step_nominal(want);
 }
 
-/** @brief One consumer wake: reclaim the device's finished buffers (OpenAL), apply the producer's requests, update the rate fit, queue resampled frames up to the target, and sample the pitch and the timeline.
+/** @brief One consumer wake: reclaim the device's finished buffers (OpenAL), sample the producer's speed and drift, apply the producer's requests, queue resampled frames up to the target, and sample the pitch and the timeline.
  *
  * The synthetic device's periods up to the wake are run by the caller
  * (PsyX_SPUFeed_SimRunTo). The caller holds the feed's mutex. */
@@ -1004,7 +907,6 @@ void consume(void)
 		reclaim_al();
 	update_speed();
 	apply_requests();
-	update_rate();
 	refill();
 	note_pitch();
 	log_periodic();
@@ -1181,7 +1083,7 @@ extern "C" void PsyX_SPUFeed_SetHold(int on)
 		{
 			/* Restart from silence: the frames left from before the hold
 			 * belong to a timeline the device has already moved past. The
-			 * consumer restarts data, the depth trim and the rate fit when
+			 * consumer restarts data, the depth trim and the speed and drift windows when
 			 * it applies the edge (apply_requests). */
 			g_feed.discarded += g_feed.count;
 			g_feed.count = 0;
@@ -1221,7 +1123,7 @@ extern "C" void PsyX_SPUFeed_SetLog(const char* path)
 	g_feed.log_t0 = SDL_GetTicksNS();
 	g_feed.log_next = 0;
 	if (g_feed.log)
-		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips drift speed nominal\n", g_feed.log);
+		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips drift speed nominal behind\n", g_feed.log);
 	SDL_UnlockMutex(g_feed.mx);
 }
 
@@ -1253,6 +1155,11 @@ extern "C" void PsyX_SPUFeed_SetTone(double hz)
 extern "C" void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods)
 {
 	g_feed.sim_slips.store(periods, std::memory_order_relaxed);
+}
+
+extern "C" void PsyX_SPUFeed_NoteSimLag(double periods)
+{
+	g_feed.sim_behind.store(periods, std::memory_order_relaxed);
 }
 extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 {

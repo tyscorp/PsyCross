@@ -4,16 +4,16 @@
 /* Device feed: carries a stream of 44.1 kHz stereo frames produced in bursts
  * on the producer's clock (the guest's) to an audio device that consumes on
  * its own clock. Frames queue in a FIFO; a resampler drains it into one
- * OpenAL streaming source at a ratio that tracks the producer's rate against
- * the device's and holds the queued depth at a target. The rate and the
- * depth are measured from the frames the device has consumed (buffers
- * processed plus the playing buffer's offset), never from a wall clock.
- * Pitch therefore follows the producer: a producer running at half speed
- * plays half a pitch lower. A queued depth more than one catch-up burst
- * over the target (a rate estimate lagging a producer that sped up) is
- * cut out at once with a 256-frame crossfade, and the rate estimate
- * restarts. A synthetic device (PsyX_SPUFeed_Simulate)
- * replaces OpenAL for measurement without one.
+ * OpenAL streaming source at a ratio fixed by the producer's nominal rate
+ * (the tick scale) and the device's drift against the host clock, measured
+ * from the frames the device has consumed against the frames pushed plus
+ * the host's slipped periods, never from a wall clock; a depth trim of at
+ * most 0.2% holds the queued depth at a target. Pitch therefore follows the
+ * tick scale and never the producer's speed: a producer slower than real
+ * time plays at its pitch with gaps (an underrun restarts data at the
+ * target). A queued depth more than one catch-up burst over the target is
+ * cut out at once with a 256-frame crossfade. A synthetic device
+ * (PsyX_SPUFeed_Simulate) replaces OpenAL for measurement without one.
  *
  * Threads: the producer (the SPU render) pushes and sets the hold, the
  * phase and the nominal rate; one consumer thread (the host's) runs
@@ -47,7 +47,7 @@ typedef struct PsyX_SPUFeed_Stats {
 	int    depth_p50;
 	int    depth_p99;
 	double ratio;                   /* current input frames per output frame */
-	double rate;                    /* producer/device rate estimate */
+	double rate;                    /* nominal rate times drift: the ratio without its trim */
 	/* Accounting: pushed = taken + overflow + discarded + fifo (input
 	 * frames); consumed = data_out + silence_out (output frames). */
 	unsigned long long taken;       /* input frames the resampler consumed */
@@ -69,8 +69,8 @@ typedef struct PsyX_SPUFeed_Stats {
 	double speed;                   /* producer frames pushed per real-time frame */
 	unsigned long long drift_fits;  /* drift fits over a full window */
 	unsigned long long drift_refits;/* drift window restarts */
-	unsigned long long slips_used;  /* host slip periods counted as producer time */
-	unsigned long long slips_dropped; /* host slip periods discarded (held, or at a release) */
+	double slips_used;              /* behind periods counted as producer time */
+	double slips_dropped;           /* behind periods discarded (held, or at a release) */
 } PsyX_SPUFeed_Stats;
 
 /* Create the feed's mutex and FIFO. A host that opens the device on another
@@ -89,7 +89,8 @@ void PsyX_SPUFeed_Push(const short* frames, int n);
 
 /* Consumer side, OpenAL device: reclaim the buffers the device finished,
  * apply the producer's pending hold edge and nominal-rate change, update the
- * depth and rate estimates, and queue resampled frames up to the target.
+ * depth, producer-speed and drift estimates, and queue resampled frames up
+ * to the target.
  * Called by the consumer thread every PsyX_SPUFeed_WakePeriodNs(); a no-op
  * on the synthetic device. */
 void PsyX_SPUFeed_Consume(void);
@@ -122,11 +123,10 @@ void PsyX_SPUFeed_SetHold(int on);
 
 /* The producer's nominal rate relative to real time (1.0; 0.5 when the
  * host runs its guest at half speed): a request the consumer applies at its
- * next wake, so it may be made before the consumer starts. A change steps the rate estimate and
+ * next wake, so it may be made before the consumer starts. A change steps
  * the resampling ratio by new/old at once, so the queued depth holds its
- * target through the change and the pitch steps with the producer; the
- * estimate then tracks the drift between the producer's and the device's
- * clocks. Below 1.0 the depth target grows by twice the excess of one
+ * target through the change and the pitch steps with the tick scale; the
+ * drift window restarts, the prior drift held until it fills. Below 1.0 the depth target grows by twice the excess of one
  * VBL's push (737/rate output frames) over 737 frames; a depth the change
  * leaves more than the deadband over the new target is dropped. */
 void PsyX_SPUFeed_SetNominalRate(double rate);
@@ -155,11 +155,16 @@ void PsyX_SPUFeed_SetTap(const char* path);
 void PsyX_SPUFeed_SetTone(double hz);
 
 /* The host's total of sim slip periods (deadline periods of wall time the
- * host discarded). Each slipped period is 737.14 producer frames the
- * producer did not push; the consumer adds them to the producer's time to
- * measure the producer's speed and the device's drift against the host
- * clock (logged on the timeline and in the stats). */
+ * host discarded); logged on the timeline. */
 void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods);
+
+/* The sim periods of real time the producer is behind: the host's slipped
+ * periods plus its sim deadline's current lag behind now, published once
+ * per sim step as one value. Each is 737.14 producer frames not pushed; the
+ * consumer adds them to the producer's time to measure the producer's speed
+ * and the device's drift against the host clock (logged on the timeline
+ * and in the stats). */
+void PsyX_SPUFeed_NoteSimLag(double periods);
 
 /* Synthetic device for measurement: no OpenAL; the device consumes one
  * 1024-frame period at a time on the clock PsyX_SPUFeed_SimRunTo advances,
