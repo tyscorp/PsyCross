@@ -118,11 +118,13 @@
  *           with.
  * FEED_SPEED_WIN spans the interval between slip lumps (at least 4
  * periods each, every 4 / (1/s - 1) VBLs at speed s): 6.6 s at 0.99x,
- * 3.3 s at 0.98x. The drift window restarts at a hold edge, an underrun, a
- * drop, a tick-scale step and a slip, and the prior drift is kept until
+ * 3.3 s at 0.98x. The drift window restarts at a hold edge, a tick-scale
+ * step and a slip, and the prior drift is kept until
  * the window spans FEED_DRIFT_SPAN, so the drift is measured while
  * the producer keeps up and held through a slow stretch; the speed window
- * restarts at a hold edge.
+ * restarts at a hold edge. An underrun or a drop moves neither t (pushed
+ * and behind frames) nor x (consumed frames, silence included), so the
+ * drift window runs through them.
  * Behind periods the host counts while held, and in the FEED_SLIP_GUARD
  * wakes after a release, are discarded. The drift is clamped to
  * +-FEED_DRIFT_MAX. Both fits are refreshed every FEED_FIT_EVERY wakes. */
@@ -631,7 +633,6 @@ void drop_input(uint32_t n)
 void drop_surplus(double surplus, const char* ev)
 {
 	drop_input((uint32_t)(surplus * g_feed.ratio));
-	refit_drift();
 	log_event(ev);
 	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
@@ -1010,7 +1011,6 @@ void starve(void)
 	{
 		g_feed.underruns++;
 		g_feed.ph[g_feed.phase].underruns++;
-		refit_drift();
 	}
 	log_event(g_feed.hold ? "drain" : "UNDERRUN");
 }
