@@ -264,7 +264,7 @@ int CdReadSync(int mode, u_char *result);
 int CdReady(int mode, u_char *result) ;
 int CdSetDebug(int level);
 int CdSync(int mode, u_char *result) ;
-void (*CdDataCallback(void (*func)()));
+void* CdDataCallback(void (*func)());
 CdlCB CdReadCallback(CdlCB func);
 CdlCB CdReadyCallback(CdlCB func);
 CdlCB CdSyncCallback(CdlCB func);
