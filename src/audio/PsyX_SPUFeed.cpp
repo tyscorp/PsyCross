@@ -178,6 +178,10 @@
 /* Test tone (PsyX_SPUFeed_SetTone): amplitude of the sine that replaces
  * every pushed frame. */
 #define FEED_TONE_AMP      12000.0
+/* Event ring slot: the sequence word, wall ns, consumed, pushed, slips,
+ * kind/phase/flags/tag, fifo/underruns, then ratio, speed, drift, depth,
+ * stretch rate, behind and the kind's value as double bits. */
+#define FEED_EV_WORDS      14
 #define FEED_TWO_PI        6.283185307179586
 
 namespace {
@@ -298,6 +302,12 @@ struct Feed {
 	uint32_t  pitch_hist[FEED_PITCH_BINS] = {};
 	uint64_t  pitch_n = 0;
 	double    pitch_lo = 0.0, pitch_hi = 0.0;  /* extreme ratios, cents */
+	/* Event ring (PsyX_SPUFeed_GetEvents): FEED_EV_WORDS words per slot, the
+	 * first a sequence word (2 * index + 1 while the slot is written, 2 *
+	 * index + 2 once it holds event `index`); ev_n counts the events
+	 * recorded. Written under the mutex, read without it. */
+	std::atomic<uint64_t> ev_w[PSYX_SPUFEED_EVENTS][FEED_EV_WORDS];
+	std::atomic<uint64_t> ev_n{0};
 } g_feed;
 
 int16_t s_fill[FEED_BUF_FRAMES * 2];
@@ -400,15 +410,102 @@ void pitch_stats(PsyX_SPUFeed_Stats* out)
 	out->pitch_max_c = fabs(lo) > fabs(hi) ? lo : hi;
 }
 
-/** @brief Write one timeline line: wall milliseconds since the log opened (a genuine wall-time read: the log times the host against the device), the event, the host's tag, the phase, and the counters. */
-void log_event(const char* ev)
+const char* const k_event_names[PSYX_SPUFEED_EV_KINDS] = {
+	"tick", "phase", "hold", "release", "prime", "UNDERRUN", "drain", "OVERFLOW", "overflow-end",
+	"lag-drop", "step-drop", "stretch", "stretch-end", "slip",
+};
+
+/** @brief The bits of a double, for an event ring word. */
+inline uint64_t dbits(double v)
 {
+	uint64_t u;
+	memcpy(&u, &v, sizeof u);
+	return u;
+}
+
+/** @brief The double whose bits an event ring word holds. */
+inline double dfrom(uint64_t u)
+{
+	double v;
+	memcpy(&v, &u, sizeof v);
+	return v;
+}
+
+/** @brief Record one event into the ring: the sequence word marks the slot odd while its words are stored and even, naming the event, once they are.
+ *
+ * The caller holds the feed's mutex, which serializes the writers; a
+ * reader validates the sequence word around its copy (read_event).
+ * @param kind PSYX_SPUFEED_EV_*.
+ * @param value The kind's value (PsyX_SPUFeed_Event.value). */
+void record_event(int kind, double value)
+{
+	const uint64_t idx = g_feed.ev_n.load(std::memory_order_relaxed);
+	std::atomic<uint64_t>* w = g_feed.ev_w[idx % PSYX_SPUFEED_EVENTS];
+	w[0].store(2 * idx + 1, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	const int flags = (g_feed.hold.load(std::memory_order_relaxed) ? PSYX_SPUFEED_EVF_HOLD : 0)
+	                | (g_feed.playing ? PSYX_SPUFEED_EVF_PLAYING : 0) | (g_feed.st_on ? PSYX_SPUFEED_EVF_STRETCH : 0);
+	const uint64_t words[FEED_EV_WORDS - 1] = {
+		(uint64_t)SDL_GetTicksNS(), g_feed.consumed, g_feed.pushed, g_feed.sim_slips.load(std::memory_order_relaxed),
+		(uint64_t)(kind & 0xff) | (uint64_t)(g_feed.phase.load(std::memory_order_relaxed) & 0xff) << 8
+			| (uint64_t)(flags & 0xff) << 16 | (uint64_t)(uint32_t)g_feed.tag.load(std::memory_order_relaxed) << 32,
+		(uint64_t)g_feed.count | (uint64_t)(uint32_t)g_feed.underruns << 32,
+		dbits(g_feed.ratio), dbits(g_feed.speed), dbits(g_feed.drift), dbits(g_feed.depth_s), dbits(g_feed.st_rate),
+		dbits(g_feed.sim_behind.load(std::memory_order_relaxed)), dbits(value),
+	};
+	for (int i = 0; i < FEED_EV_WORDS - 1; i++)
+		w[i + 1].store(words[i], std::memory_order_relaxed);
+	w[0].store(2 * idx + 2, std::memory_order_release);
+	g_feed.ev_n.store(idx + 1, std::memory_order_release);
+}
+
+/** @brief Copy event `idx` out of the ring, unless its slot holds another event or a writer rewrote it during the copy.
+ * @param idx The event's index (its number less one).
+ * @param out Receives the event.
+ * @return 1 when copied, 0 when skipped. */
+int read_event(uint64_t idx, PsyX_SPUFeed_Event* out)
+{
+	std::atomic<uint64_t>* w = g_feed.ev_w[idx % PSYX_SPUFEED_EVENTS];
+	const uint64_t s1 = w[0].load(std::memory_order_acquire);
+	if (s1 != 2 * idx + 2) return 0;
+	uint64_t u[FEED_EV_WORDS];
+	for (int i = 1; i < FEED_EV_WORDS; i++)
+		u[i] = w[i].load(std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (w[0].load(std::memory_order_relaxed) != s1) return 0;
+	out->seq = idx + 1;
+	out->wall_ns = u[1];
+	out->consumed = u[2];
+	out->pushed = u[3];
+	out->slips = u[4];
+	out->kind = (int)(u[5] & 0xff);
+	out->phase = (int)((u[5] >> 8) & 0xff);
+	out->flags = (int)((u[5] >> 16) & 0xff);
+	out->tag = (int)(int32_t)(uint32_t)(u[5] >> 32);
+	out->fifo = (unsigned)(u[6] & 0xffffffffu);
+	out->underruns = (unsigned)(u[6] >> 32);
+	out->ratio = dfrom(u[7]);
+	out->speed = dfrom(u[8]);
+	out->drift = dfrom(u[9]);
+	out->depth_s = dfrom(u[10]);
+	out->st_rate = dfrom(u[11]);
+	out->behind = dfrom(u[12]);
+	out->value = dfrom(u[13]);
+	return 1;
+}
+
+/** @brief Record one event into the ring and, while the timeline log is open, write its line: wall milliseconds since the log opened (a genuine wall-time read: the log times the host against the device), the event, the host's tag, the phase, and the counters.
+ * @param kind PSYX_SPUFEED_EV_*.
+ * @param value The kind's value (PsyX_SPUFeed_Event.value). */
+void feed_event(int kind, double value)
+{
+	record_event(kind, value);
 	if (!g_feed.log) return;
 	const double ms = (double)(SDL_GetTicksNS() - g_feed.log_t0) / 1e6;
 	fprintf(g_feed.log, "%10.3f %-9s tag=%d phase=%s hold=%d playing=%d pushed=%llu held=%llu taken=%llu "
 	        "overflow=%llu discarded=%llu fifo=%u dev=%d consumed=%llu data_out=%llu silence_out=%llu "
 	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f behind=%.3f\n",
-	        ms, ev, g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
+	        ms, k_event_names[kind], g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
 	        g_feed.hold.load(), g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
 	        (unsigned long long)g_feed.taken, (unsigned long long)g_feed.overflow,
 	        (unsigned long long)g_feed.discarded, g_feed.count, device_queued(),
@@ -419,12 +516,12 @@ void log_event(const char* ev)
 	fflush(g_feed.log);
 }
 
-/** @brief Write a periodic timeline line every 11025 consumed frames (250 ms of device time). */
-void log_periodic(void)
+/** @brief Record a periodic event every 11025 consumed frames (250 ms of device time). */
+void periodic_event(void)
 {
-	if (!g_feed.log || g_feed.consumed < g_feed.log_next) return;
+	if (g_feed.consumed < g_feed.log_next) return;
 	g_feed.log_next = g_feed.consumed + FEED_RATE / 4;
-	log_event("tick");
+	feed_event(PSYX_SPUFEED_EV_TICK, 0.0);
 }
 
 /** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_DRIFT_SPAN. */
@@ -486,6 +583,8 @@ void update_speed(void)
 	g_feed.sp_behind = behind;
 	const unsigned long long slips = g_feed.sim_slips.load(std::memory_order_relaxed);
 	const int slipped = slips != g_feed.sp_slips;
+	if (slipped)
+		feed_event(PSYX_SPUFEED_EV_SLIP, (double)(slips - g_feed.sp_slips));
 	g_feed.sp_slips = slips;
 	const uint64_t dpush = g_feed.pushed - g_feed.sp_pushed;
 	g_feed.sp_pushed = g_feed.pushed;
@@ -598,7 +697,7 @@ void fifo_append(const int16_t* f)
 		if (!g_feed.overflowing)
 		{
 			g_feed.overflowing = 1;
-			log_event("OVERFLOW");
+			feed_event(PSYX_SPUFEED_EV_OVERFLOW, (double)g_feed.overflow);
 		}
 	}
 	int16_t* dst = g_feed.fifo + g_feed.head * 2;
@@ -637,13 +736,13 @@ void drop_input(uint32_t n)
 		fade_in(g_feed.fifo + ((g_feed.tail + i) % FEED_FIFO_FRAMES) * 2);
 }
 
-/** @brief Drop the queued depth's `surplus` output frames through drop_input, log `ev`, and restart the smoothed depth from the depth left.
+/** @brief Drop the queued depth's `surplus` output frames through drop_input, record event `kind`, and restart the smoothed depth from the depth left.
  * @param surplus Output frames to drop, > 0.
- * @param ev The timeline event. */
-void drop_surplus(double surplus, const char* ev)
+ * @param kind The event (PSYX_SPUFEED_EV_LAG_DROP or PSYX_SPUFEED_EV_STEP_DROP). */
+void drop_surplus(double surplus, int kind)
 {
 	drop_input((uint32_t)(surplus * g_feed.ratio));
-	log_event(ev);
+	feed_event(kind, surplus);
 	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 }
@@ -800,14 +899,14 @@ void st_control(void)
 	{
 		g_feed.st_on = 1;
 		g_feed.st_engages++;
-		log_event("stretch");
+		feed_event(PSYX_SPUFEED_EV_STRETCH, 0.0);
 	}
 	else if (g_feed.st_on && g_feed.speed > FEED_ST_RELEASE && since_slip > FEED_SPEED_WIN)
 	{
 		g_feed.st_on = 0;
 		g_feed.st_prev = floor(g_feed.st_prev + 0.5);   /* the copy resumes on a whole frame */
 		g_feed.st_nominal = g_feed.st_prev;
-		log_event("stretch-end");
+		feed_event(PSYX_SPUFEED_EV_STRETCH_END, 0.0);
 	}
 	const double e = g_feed.playing ? (g_feed.depth_s - g_feed.target) / g_feed.target : 0.0;
 	g_feed.st_rate = fmin(fmax(g_feed.speed + FEED_ST_KD * e, FEED_ST_FLOOR), FEED_ST_CEIL);
@@ -903,7 +1002,7 @@ void bound_latency(void)
 	const double surplus = queued_depth() - g_feed.target;
 	if (surplus <= 0.0)
 		return;
-	drop_surplus(surplus, "lag-drop");
+	drop_surplus(surplus, PSYX_SPUFEED_EV_LAG_DROP);
 	g_feed.integ = 0.0;
 }
 
@@ -977,7 +1076,7 @@ void refill(void)
 		g_feed.depth_s = g_feed.depth_top_s = g_feed.target;
 		memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 		g_feed.integ = 0.0;
-		log_event("prime");
+		feed_event(PSYX_SPUFEED_EV_PRIME, (double)g_feed.target);
 	}
 	if (g_feed.playing)
 	{
@@ -1024,7 +1123,7 @@ void starve(void)
 		g_feed.underruns++;
 		g_feed.ph[g_feed.phase].underruns++;
 	}
-	log_event(g_feed.hold ? "drain" : "UNDERRUN");
+	feed_event(g_feed.hold ? PSYX_SPUFEED_EV_DRAIN : PSYX_SPUFEED_EV_UNDERRUN, 0.0);
 }
 
 /** @brief Reclaim the OpenAL buffers the source has processed, counting their frames as consumed; a source found stopped, or a data queue under one period, starves. */
@@ -1106,7 +1205,7 @@ void step_nominal(double rate)
 		return;
 	const double surplus = queued_depth() - g_feed.target;
 	if (g_feed.playing && surplus > g_feed.deadband)
-		drop_surplus(surplus, "step-drop");
+		drop_surplus(surplus, PSYX_SPUFEED_EV_STEP_DROP);
 	g_feed.depth_s = g_feed.depth_top_s = queued_depth();
 	memset(g_feed.top_ring, 0, sizeof g_feed.top_ring);
 	refill();
@@ -1138,7 +1237,7 @@ void apply_requests(void)
 				g_feed.sim_start_stall = 0.0;
 			}
 		}
-		log_event(on ? "hold" : "release");
+		feed_event(on ? PSYX_SPUFEED_EV_HOLD : PSYX_SPUFEED_EV_RELEASE, (double)g_feed.discarded);
 	}
 	const double want = g_feed.nominal_req.load(std::memory_order_acquire);
 	if (want > 0.0 && want != g_feed.nominal)
@@ -1158,7 +1257,7 @@ void consume(void)
 	st_control();
 	refill();
 	note_pitch();
-	log_periodic();
+	periodic_event();
 }
 
 } // namespace
@@ -1262,7 +1361,7 @@ extern "C" void PsyX_SPUFeed_Push(const short* frames, int n)
 	if (g_feed.overflowing && g_feed.count < FEED_FIFO_FRAMES)
 	{
 		g_feed.overflowing = 0;
-		log_event("overflow-end");
+		feed_event(PSYX_SPUFEED_EV_OVERFLOW_END, (double)g_feed.overflow);
 	}
 	SDL_UnlockMutex(g_feed.mx);
 }
@@ -1360,7 +1459,7 @@ extern "C" void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag)
 	if (phase != g_feed.phase.load(std::memory_order_relaxed))
 	{
 		g_feed.phase.store(phase, std::memory_order_relaxed);
-		log_event("phase");
+		feed_event(PSYX_SPUFEED_EV_PHASE, 0.0);
 	}
 	SDL_UnlockMutex(g_feed.mx);
 }
@@ -1479,5 +1578,41 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 		out->phase[i] = g_feed.ph[i];
 		snprintf(out->phase_name[i], sizeof out->phase_name[i], "%s", g_feed.phase_name[i]);
 	}
+	out->device = g_feed.sim ? PSYX_SPUFEED_DEV_SYNTHETIC : (g_feed.open ? PSYX_SPUFEED_DEV_OPENAL : PSYX_SPUFEED_DEV_NONE);
+	out->hold = g_feed.hold.load(std::memory_order_relaxed);
+	out->playing = g_feed.playing;
+	out->cur_phase = g_feed.phase.load(std::memory_order_relaxed);
+	out->tag = g_feed.tag.load(std::memory_order_relaxed);
+	out->queued = (g_feed.open || g_feed.sim) ? device_queued_data() : 0;
+	out->depth_s = g_feed.depth_s;
+	out->st_rate = g_feed.st_rate;
+	out->nominal = g_feed.nominal;
+	out->slips = g_feed.sim_slips.load(std::memory_order_relaxed);
+	out->behind = g_feed.sim_behind.load(std::memory_order_relaxed);
+	out->events = g_feed.ev_n.load(std::memory_order_relaxed);
 	SDL_UnlockMutex(g_feed.mx);
+}
+
+extern "C" const char* PsyX_SPUFeed_EventName(int kind)
+{
+	return kind >= 0 && kind < PSYX_SPUFEED_EV_KINDS ? k_event_names[kind] : "?";
+}
+
+extern "C" int PsyX_SPUFeed_GetEvents(PsyX_SPUFeed_Event* out, int max, unsigned long long* total,
+                                      unsigned long long* skipped)
+{
+	const uint64_t n_all = g_feed.ev_n.load(std::memory_order_acquire);
+	uint64_t n = n_all < PSYX_SPUFEED_EVENTS ? n_all : PSYX_SPUFEED_EVENTS;
+	if (max < 0) max = 0;
+	if (n > (uint64_t)max) n = (uint64_t)max;
+	int got = 0;
+	unsigned long long miss = 0;
+	for (uint64_t idx = n_all - n; idx < n_all && out; idx++)
+	{
+		if (read_event(idx, &out[got])) got++;
+		else miss++;
+	}
+	if (total) *total = n_all;
+	if (skipped) *skipped = miss;
+	return got;
 }

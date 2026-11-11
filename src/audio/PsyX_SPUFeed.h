@@ -77,7 +77,93 @@ typedef struct PsyX_SPUFeed_Stats {
 	int st_on;                      /* engaged now */
 	double st_corr_p01;             /* 1st percentile of the best normalized correlation per hop with signal (-1 without hops) */
 	double st_corr_p50;             /* its median */
+	/* State at the call. */
+	int device;                     /* PSYX_SPUFEED_DEV_* */
+	int hold;                       /* the producer is held */
+	int playing;                    /* data (not silence) is queued */
+	int cur_phase;                  /* the host's phase index */
+	int tag;                        /* the host's tag (its VBL count) */
+	int queued;                     /* frames of data queued at the device */
+	double depth_s;                 /* smoothed queued depth, output frames */
+	double st_rate;                 /* stretch rate, input frames per output frame */
+	double nominal;                 /* the producer's nominal rate */
+	unsigned long long slips;       /* the host's sim slip periods */
+	double behind;                  /* sim periods the producer is behind real time */
+	unsigned long long events;      /* events recorded so far (PsyX_SPUFeed_GetEvents) */
 } PsyX_SPUFeed_Stats;
+
+/* PsyX_SPUFeed_Stats.device */
+#define PSYX_SPUFEED_DEV_NONE      0   /* no device: pushes are discarded */
+#define PSYX_SPUFEED_DEV_OPENAL    1
+#define PSYX_SPUFEED_DEV_SYNTHETIC 2
+
+/* Event ring: every timeline event (the kinds below) is recorded into a
+ * ring of the last PSYX_SPUFEED_EVENTS events whether or not the timeline
+ * log is open. The writer is whichever thread raises the event, always
+ * under the feed's mutex (the consumer: periodic samples, primes,
+ * underruns, drains, drops, holds, releases, stretch edges, slips; the
+ * producer: overflows and phase changes). A reader takes no lock: each
+ * slot carries a sequence word, and a slot rewritten during the copy is
+ * skipped. Recording allocates nothing and prints nothing. */
+#define PSYX_SPUFEED_EVENTS 2048
+
+enum
+{
+	PSYX_SPUFEED_EV_TICK = 0,      /* periodic sample, every 250 ms of device time */
+	PSYX_SPUFEED_EV_PHASE,         /* the host's phase changed */
+	PSYX_SPUFEED_EV_HOLD,          /* the consumer applied a hold */
+	PSYX_SPUFEED_EV_RELEASE,       /* the consumer applied a release */
+	PSYX_SPUFEED_EV_PRIME,         /* data started at the target depth */
+	PSYX_SPUFEED_EV_UNDERRUN,      /* data starved while not held */
+	PSYX_SPUFEED_EV_DRAIN,         /* data ran out while held */
+	PSYX_SPUFEED_EV_OVERFLOW,      /* the FIFO filled; pushes drop its oldest frames */
+	PSYX_SPUFEED_EV_OVERFLOW_END,  /* the FIFO is below full again */
+	PSYX_SPUFEED_EV_LAG_DROP,      /* the latency bound dropped a surplus */
+	PSYX_SPUFEED_EV_STEP_DROP,     /* a nominal-rate step dropped a surplus */
+	PSYX_SPUFEED_EV_STRETCH,       /* the time stretch engaged */
+	PSYX_SPUFEED_EV_STRETCH_END,   /* the time stretch released */
+	PSYX_SPUFEED_EV_SLIP,          /* the host's slip count rose */
+	PSYX_SPUFEED_EV_KINDS
+};
+
+/* PsyX_SPUFeed_Event.flags */
+#define PSYX_SPUFEED_EVF_HOLD    1
+#define PSYX_SPUFEED_EVF_PLAYING 2
+#define PSYX_SPUFEED_EVF_STRETCH 4
+
+typedef struct PsyX_SPUFeed_Event {
+	unsigned long long seq;        /* event number, from 1 */
+	unsigned long long wall_ns;    /* SDL_GetTicksNS() at the event */
+	unsigned long long consumed;   /* frames the device had consumed (the device clock) */
+	unsigned long long pushed;     /* frames the producer had pushed */
+	unsigned long long slips;      /* the host's sim slip periods */
+	int kind;                      /* PSYX_SPUFEED_EV_* */
+	int phase;                     /* the host's phase index */
+	int tag;                       /* the host's tag (its VBL count) */
+	int flags;                     /* PSYX_SPUFEED_EVF_* */
+	unsigned int fifo;             /* FIFO frames */
+	unsigned int underruns;        /* underruns so far */
+	double ratio;                  /* input frames per output frame */
+	double speed;                  /* measured producer speed */
+	double drift;                  /* producer-time frames per device frame */
+	double depth_s;                /* smoothed queued depth, output frames */
+	double st_rate;                /* stretch rate */
+	double behind;                 /* sim periods the producer is behind real time */
+	double value;                  /* per kind: output frames dropped (LAG_DROP, STEP_DROP), slip periods added
+	                                  (SLIP), the depth target (PRIME), frames dropped on overflow so far
+	                                  (OVERFLOW, OVERFLOW_END), frames discarded so far (HOLD, RELEASE), else 0 */
+} PsyX_SPUFeed_Event;
+
+/* The timeline name of an event kind ("tick", "phase", "UNDERRUN", ...),
+ * as the log writes it; "?" outside the range. */
+const char* PsyX_SPUFeed_EventName(int kind);
+
+/* Copy the newest events, at most `max`, oldest first into `out`; returns
+ * the count copied. `total` (may be NULL) receives the events recorded so
+ * far and `skipped` (may be NULL) the slots of the copied range that a
+ * writer rewrote during the copy. Takes no lock; any thread. */
+int PsyX_SPUFeed_GetEvents(PsyX_SPUFeed_Event* out, int max, unsigned long long* total,
+                           unsigned long long* skipped);
 
 /* Create the feed's mutex and FIFO. A host that opens the device on another
  * thread calls this first, on the thread that also drives the feed, so the
@@ -142,9 +228,10 @@ void PsyX_SPUFeed_SetNominalRate(double rate);
  * primes are counted per phase, and the timeline log names both. */
 void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag);
 
-/* Timeline log: one line per hold, release, prime, underrun, overflow
- * start and end, and every 250 ms of device time, with the counters.
- * NULL or "" closes it. */
+/* Timeline log: one line per event of the event ring (PSYX_SPUFEED_EV_*:
+ * holds, releases, primes, underruns, drains, overflow starts and ends,
+ * drops, stretch edges, slips, phase changes, and a sample every 250 ms of
+ * device time), with the counters. NULL or "" closes it. */
 void PsyX_SPUFeed_SetLog(const char* path);
 
 /* Device-output tap: every frame the device plays, in order, as raw s16
