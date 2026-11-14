@@ -77,6 +77,13 @@ typedef struct PsyX_SPUFeed_Stats {
 	int st_on;                      /* engaged now */
 	double st_corr_p01;             /* 1st percentile of the best normalized correlation per hop with signal (-1 without hops) */
 	double st_corr_p50;             /* its median */
+	unsigned long long lags;        /* lag episodes opened (PSYX_SPUFEED_EV_LAG) */
+	/* Content rate: producer frames played per output frame over the
+	 * nominal rate (the resampling ratio times the stretch rate while
+	 * engaged), its extremes over the consumer's wakes while data plays;
+	 * 0 before data plays. */
+	double tempo_lo;
+	double tempo_hi;
 	/* State at the call. */
 	int device;                     /* PSYX_SPUFEED_DEV_* */
 	int hold;                       /* the producer is held */
@@ -123,6 +130,7 @@ enum
 	PSYX_SPUFEED_EV_STRETCH,       /* the time stretch engaged */
 	PSYX_SPUFEED_EV_STRETCH_END,   /* the time stretch released */
 	PSYX_SPUFEED_EV_SLIP,          /* the host's slip count rose */
+	PSYX_SPUFEED_EV_LAG,           /* a lag episode opened: the host slipped or its deadline lagged over 3 periods */
 	PSYX_SPUFEED_EV_KINDS
 };
 
@@ -130,6 +138,13 @@ enum
 #define PSYX_SPUFEED_EVF_HOLD    1
 #define PSYX_SPUFEED_EVF_PLAYING 2
 #define PSYX_SPUFEED_EVF_STRETCH 4
+
+/* PsyX_SPUFeed_Event.value of PSYX_SPUFEED_EV_STRETCH: what engaged it. */
+#define PSYX_SPUFEED_ST_BY_SPEED      1   /* the measured producer speed */
+#define PSYX_SPUFEED_ST_BY_SECOND_LAG 2   /* a lag episode opened within the pair window of the last one */
+#define PSYX_SPUFEED_ST_BY_HELD_LAG   3   /* a lag episode outlasted the catch-up hold */
+#define PSYX_SPUFEED_ST_BY_LAG        4   /* any lag (OPENPETE_AUDIO_FEED_STRETCH_RULE=single) */
+#define PSYX_SPUFEED_ST_BY_SLIP       5   /* a slip: discarded periods the catch-up never pushes */
 
 typedef struct PsyX_SPUFeed_Event {
 	unsigned long long seq;        /* event number, from 1 */
@@ -151,7 +166,9 @@ typedef struct PsyX_SPUFeed_Event {
 	double behind;                 /* sim periods the producer is behind real time */
 	double value;                  /* per kind: output frames dropped (LAG_DROP, STEP_DROP), slip periods added
 	                                  (SLIP), the depth target (PRIME), frames dropped on overflow so far
-	                                  (OVERFLOW, OVERFLOW_END), frames discarded so far (HOLD, RELEASE), else 0 */
+	                                  (OVERFLOW, OVERFLOW_END), frames discarded so far (HOLD, RELEASE), the
+	                                  largest deadline lag since the last wake in periods (LAG), the trigger
+	                                  (STRETCH, PSYX_SPUFEED_ST_BY_*), else 0 */
 } PsyX_SPUFeed_Event;
 
 /* The timeline name of an event kind ("tick", "phase", "UNDERRUN", ...),
@@ -230,8 +247,10 @@ void PsyX_SPUFeed_SetPhase(int phase, const char* name, int tag);
 
 /* Timeline log: one line per event of the event ring (PSYX_SPUFEED_EV_*:
  * holds, releases, primes, underruns, drains, overflow starts and ends,
- * drops, stretch edges, slips, phase changes, and a sample every 250 ms of
- * device time), with the counters. NULL or "" closes it. */
+ * drops, stretch edges, slips, lag episodes, phase changes, and a sample
+ * every 250 ms of device time, or every OPENPETE_AUDIO_FEED_LOG_EVERY
+ * device frames when that is set at the call), with the counters, the
+ * queued depth and the event's value. NULL or "" closes it. */
 void PsyX_SPUFeed_SetLog(const char* path);
 
 /* Device-output tap: every frame the device plays, in order, as raw s16
@@ -253,7 +272,10 @@ void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods);
 
 /* The sim periods of real time the producer is behind: the host's slipped
  * periods plus its sim deadline's current lag behind now, published once
- * per sim step as one value. Each is 737.14 producer frames not pushed; the
+ * per sim step as one value. The largest lag (the value less the slipped
+ * periods published before it) since the consumer's last wake is kept, so
+ * a lag the host's catch-up steps clear between two wakes still reaches the
+ * stretch's engagement. Each is 737.14 producer frames not pushed; the
  * consumer adds them to the producer's time to measure the producer's speed
  * and the device's drift against the host clock (logged on the timeline
  * and in the stats). */

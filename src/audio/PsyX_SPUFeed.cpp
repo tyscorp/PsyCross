@@ -148,12 +148,28 @@
  * the input copied unchanged; the stage then copies frame by frame and adds
  * no latency.
  * Engagement: the measured producer speed below FEED_ST_ENGAGE engages the
- * stretch, above FEED_ST_RELEASE releases it; since the speed lags its 8 s
- * window, a host slip, or a deadline lag over FEED_ST_LAG periods (a slip
- * on its way: the depth has already lost those frames), within
- * FEED_ST_SLIP_RECENT while the smoothed depth
- * is below the target also engages it, before the depth runs out, and the
- * release also waits until no slip lies inside the speed's window. Engaged, the stretch rate
+ * stretch, above FEED_ST_RELEASE releases it. The speed lags its 8 s
+ * window, so a host turning slow would empty the depth before it engaged;
+ * the host's lag engages it sooner, on a second lag (note_lag). The host
+ * is late at a consumer wake that finds a slip since the last wake, or the
+ * largest deadline lag the host published since the last wake over
+ * FEED_ST_LAG periods (a slip on its way). A lag episode opens at a late
+ * wake and closes at the first wake that finds the host on time, so the
+ * late deadlines a host catches up after one stall are one episode. One
+ * episode leaves the stretch alone: a stall the host catches up costs no
+ * frames (the depth dips by the stall and the catch-up pushes refill it),
+ * and engaging would play the music slower for a stall that is over. The
+ * second lag marks the host slow: an episode that opens within
+ * FEED_ST_LAG_PAIR of the previous one's start, or an episode still open
+ * FEED_ST_LAG_HOLD after its start (the host is not catching up: each
+ * further deadline is late again). A slip is a second lag of its own: the
+ * periods it discards are frames the catch-up never pushes, so the depth
+ * stays that much lower until the stretch refills it. A second lag within FEED_ST_SLIP_RECENT
+ * while the smoothed depth is below the target engages the stretch. Lags
+ * while held, at the wake that applies a release, or in the slip guard
+ * after it are not counted. The
+ * release waits until no slip or lag lies inside the speed's window.
+ * Engaged, the stretch rate
  * (input frames per output frame) is the producer speed plus FEED_ST_KD
  * times the smoothed depth error over the target, within [FEED_ST_FLOOR,
  * FEED_ST_CEIL]: the speed estimate lags its 8 s window, and the depth
@@ -168,8 +184,18 @@
 #define FEED_ST_RELEASE    0.995
 #define FEED_ST_FLOOR      0.75
 #define FEED_ST_KD         1.0
-#define FEED_ST_LAG         3.0           /* sim periods the host's deadline lags (under the slip clamp's 4) that count as a slip for engagement */
-#define FEED_ST_SLIP_RECENT (FEED_RATE * 2.0) /* a slip this recent with the depth below its deadband engages at once */
+#define FEED_ST_LAG         3.0           /* sim periods the host's deadline lags (under the slip clamp's 4 behind the next deadline) that make the host late */
+#define FEED_ST_SLIP_RECENT (FEED_RATE * 2.0) /* a second lag this recent with the depth below the target engages */
+/* Second lag, a pair: a lag episode opening within 2 s of device time of
+ * the previous episode's start (120 VBLs) is a host stalling again before
+ * a stall's catch-up and the depth's dip are behind it. */
+#define FEED_ST_LAG_PAIR    (FEED_RATE * 2.0)
+/* Second lag, a held episode: a lag episode still open 6 sim periods
+ * (100 ms) after its start. A host catching up a stall clears its lag over
+ * FEED_ST_LAG within this while each catch-up tick takes up to 12 ms of
+ * the 16.7 ms period (from the slip clamp's 5 periods late, down 0.28 of a
+ * period per tick); a host slower than real time never clears it. */
+#define FEED_ST_LAG_HOLD    (6.0 * FEED_SLIP_FRAMES)
 #define FEED_ST_QUIET      64.0           /* splice-quality instrument: continuations below this RMS (channel sum) are not scored */
 #define FEED_ST_CEIL       1.05           /* engaged, a depth over the target is drained by compressing up to this rate */
 /* Trim freeze: below this measured producer speed the depth trim is 0 (the
@@ -225,6 +251,7 @@ struct Feed {
 	std::atomic<double>   nominal_req{1.0};       /* the nominal rate the producer asked for */
 	std::atomic<unsigned long long> sim_slips{0}; /* the host's sim slip periods so far */
 	std::atomic<double>   sim_behind{0.0};        /* sim periods the producer is behind real time: slipped plus the deadline's lag */
+	std::atomic<double>   sim_lag_peak{0.0};      /* the largest deadline lag (behind less slipped) published since the consumer's last wake */
 	int       playing = 0;   /* data (not silence) is being queued */
 
 	/* Device: an OpenAL streaming source, or the synthetic device. */
@@ -264,6 +291,7 @@ struct Feed {
 	FILE*     log = nullptr;
 	uint64_t  log_next = 0;            /* consumed frames at the next periodic line */
 	uint64_t  log_t0 = 0;
+	uint64_t  log_every = 0;           /* consumed frames between periodic events, 0 for FEED_RATE / 4 (OPENPETE_AUDIO_FEED_LOG_EVERY) */
 	std::atomic<int> tag{0};           /* the host's tag (its VBL count) */
 	/* Producer speed and drift: samples (x, p, t) at every wake, oldest
 	 * first from ring_tail, and the device frame each window starts at. */
@@ -291,6 +319,12 @@ struct Feed {
 	double    st_nominal = 0.0;         /* nominal start of the last segment */
 	int       st_on = 0;                /* the stretch is engaged */
 	double    st_slip_x = -1e18;        /* consumed frames at the host's last slip or lag over FEED_ST_LAG */
+	double    st_lag2_x = -1e18;        /* consumed frames at the host's last second lag (note_lag) */
+	int       st_lag2_by = 0;           /* what marked it: PSYX_SPUFEED_ST_BY_* */
+	int       lag_open = 0;             /* a lag episode is open */
+	double    lag_x0 = -1e18;           /* consumed frames at the last episode's start */
+	uint64_t  lags = 0;                 /* lag episodes opened */
+	int       st_single = -1;           /* OPENPETE_AUDIO_FEED_STRETCH_RULE=single, read once on the consumer (-1 unread) */
 	double    st_rate = 1.0;            /* input frames per output frame while engaged */
 	uint64_t  st_hops = 0, st_engages = 0;
 	uint32_t  st_corr_hist[101] = {};   /* best normalized correlation per stretched hop, 0.01 bins */
@@ -298,10 +332,12 @@ struct Feed {
 	double    tone_phase = 0.0;        /* its phase at the next pushed frame, radians */
 	int       overflowing = 0;
 	int       depth_min = 1 << 30;
+	int       depth_low = 1 << 30;     /* the least device depth at a period since the last periodic event (timeline `low=`) */
 	uint32_t  depth_hist[64] = {};     /* depth at a device period, 128-frame bins */
 	uint32_t  pitch_hist[FEED_PITCH_BINS] = {};
 	uint64_t  pitch_n = 0;
 	double    pitch_lo = 0.0, pitch_hi = 0.0;  /* extreme ratios, cents */
+	double    tempo_lo = 0.0, tempo_hi = 0.0;  /* extreme content rates (ratio times the engaged stretch rate) over the nominal rate */
 	/* Event ring (PsyX_SPUFeed_GetEvents): FEED_EV_WORDS words per slot, the
 	 * first a sequence word (2 * index + 1 while the slot is written, 2 *
 	 * index + 2 once it holds event `index`); ev_n counts the events
@@ -359,19 +395,26 @@ void note_depth(int depth)
 	g_feed.pulls++;
 	if (!g_feed.playing) return;
 	if (depth < g_feed.depth_min) g_feed.depth_min = depth;
+	if (depth < g_feed.depth_low) g_feed.depth_low = depth;
 	int bin = depth / 128;
 	if (bin < 0) bin = 0;
 	if (bin > 63) bin = 63;
 	g_feed.depth_hist[bin]++;
 }
 
-/** @brief Record the ratio of one pump while data plays into the pitch histogram. */
+/** @brief Record the ratio of one pump while data plays into the pitch histogram.
+ *
+ * The content rate's extremes (the ratio times the engaged stretch rate,
+ * over the nominal rate) are kept beside it. */
 void note_pitch(void)
 {
 	if (!g_feed.playing) return;
 	const double c = 1200.0 * log2(g_feed.ratio);
 	if (!g_feed.pitch_n || c < g_feed.pitch_lo) g_feed.pitch_lo = c;
 	if (!g_feed.pitch_n || c > g_feed.pitch_hi) g_feed.pitch_hi = c;
+	const double tempo = g_feed.ratio * (g_feed.st_on ? g_feed.st_rate : 1.0) / g_feed.nominal;
+	if (!g_feed.pitch_n || tempo < g_feed.tempo_lo) g_feed.tempo_lo = tempo;
+	if (!g_feed.pitch_n || tempo > g_feed.tempo_hi) g_feed.tempo_hi = tempo;
 	long bin = lrint((c + FEED_PITCH_SPAN) / FEED_PITCH_RES);
 	if (bin < 0) bin = 0;
 	if (bin >= FEED_PITCH_BINS) bin = FEED_PITCH_BINS - 1;
@@ -412,7 +455,7 @@ void pitch_stats(PsyX_SPUFeed_Stats* out)
 
 const char* const k_event_names[PSYX_SPUFEED_EV_KINDS] = {
 	"tick", "phase", "hold", "release", "prime", "UNDERRUN", "drain", "OVERFLOW", "overflow-end",
-	"lag-drop", "step-drop", "stretch", "stretch-end", "slip",
+	"lag-drop", "step-drop", "stretch", "stretch-end", "slip", "lag",
 };
 
 /** @brief The bits of a double, for an event ring word. */
@@ -494,6 +537,8 @@ int read_event(uint64_t idx, PsyX_SPUFeed_Event* out)
 	return 1;
 }
 
+double queued_depth(void);
+
 /** @brief Record one event into the ring and, while the timeline log is open, write its line: wall milliseconds since the log opened (a genuine wall-time read: the log times the host against the device), the event, the host's tag, the phase, and the counters.
  * @param kind PSYX_SPUFEED_EV_*.
  * @param value The kind's value (PsyX_SPUFeed_Event.value). */
@@ -504,7 +549,8 @@ void feed_event(int kind, double value)
 	const double ms = (double)(SDL_GetTicksNS() - g_feed.log_t0) / 1e6;
 	fprintf(g_feed.log, "%10.3f %-9s tag=%d phase=%s hold=%d playing=%d pushed=%llu held=%llu taken=%llu "
 	        "overflow=%llu discarded=%llu fifo=%u dev=%d consumed=%llu data_out=%llu silence_out=%llu "
-	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f behind=%.3f\n",
+	        "underruns=%llu ratio=%.5f rate=%.5f slips=%llu drift=%.6f speed=%.4f nominal=%.4f behind=%.3f "
+	        "depth=%.0f low=%d stretch=%d st_rate=%.4f value=%.3f\n",
 	        ms, k_event_names[kind], g_feed.tag.load(), g_feed.phase_name[g_feed.phase][0] ? g_feed.phase_name[g_feed.phase] : "?",
 	        g_feed.hold.load(), g_feed.playing, (unsigned long long)g_feed.pushed, (unsigned long long)g_feed.held,
 	        (unsigned long long)g_feed.taken, (unsigned long long)g_feed.overflow,
@@ -512,16 +558,21 @@ void feed_event(int kind, double value)
 	        (unsigned long long)g_feed.consumed, (unsigned long long)g_feed.data_out,
 	        (unsigned long long)g_feed.silence_out, (unsigned long long)g_feed.underruns,
 	        g_feed.ratio, g_feed.rate, g_feed.sim_slips.load(), g_feed.drift, g_feed.speed, g_feed.nominal,
-	        g_feed.sim_behind.load(std::memory_order_relaxed));
+	        g_feed.sim_behind.load(std::memory_order_relaxed), queued_depth(),
+	        g_feed.depth_low == (1 << 30) ? -1 : g_feed.depth_low, g_feed.st_on, g_feed.st_rate, value);
 	fflush(g_feed.log);
 }
 
-/** @brief Record a periodic event every 11025 consumed frames (250 ms of device time). */
+/** @brief Record a periodic event every 11025 consumed frames (250 ms of device time), or every log_every frames when set.
+ *
+ * The event's line carries the least device depth since the previous one,
+ * which restarts after it. */
 void periodic_event(void)
 {
 	if (g_feed.consumed < g_feed.log_next) return;
-	g_feed.log_next = g_feed.consumed + FEED_RATE / 4;
+	g_feed.log_next = g_feed.consumed + (g_feed.log_every ? g_feed.log_every : FEED_RATE / 4);
 	feed_event(PSYX_SPUFEED_EV_TICK, 0.0);
+	g_feed.depth_low = 1 << 30;
 }
 
 /** @brief Restart the drift window at the device's current frame; the prior drift holds until the window spans FEED_DRIFT_SPAN. */
@@ -570,6 +621,59 @@ int ring_slope(const double* y, double* out)
 	return 1;
 }
 
+/** @brief Mark a second lag at device frame `x` for the stretch's engagement (st_control).
+ * @param x Consumed frames.
+ * @param by What marked it (PSYX_SPUFEED_ST_BY_*). */
+void mark_lag2(double x, int by)
+{
+	g_feed.st_lag2_x = x;
+	g_feed.st_lag2_by = by;
+}
+
+/** @brief Follow the host's lag episodes at one consumer wake and mark the second lag that engages the stretch.
+ *
+ * An episode opens at a late wake and closes at the first wake on time, or
+ * at a wake while held or in the slip guard, which counts no lag. Its
+ * opening is recorded (PSYX_SPUFEED_EV_LAG). An episode opening within
+ * FEED_ST_LAG_PAIR of the previous one's start marks a second lag, as do
+ * every wake of an episode open FEED_ST_LAG_HOLD or longer and every slip. Under
+ * OPENPETE_AUDIO_FEED_STRETCH_RULE=single every late wake marks one,
+ * guarded or not.
+ * @param late The host slipped since the last wake, or its largest deadline lag since then is over FEED_ST_LAG.
+ * @param slipped The host slipped since the last wake.
+ * @param lag That largest deadline lag, sim periods.
+ * @param guarded The feed is held, applies a release this wake, or is in the slip guard after one. */
+void note_lag(int late, int slipped, double lag, int guarded)
+{
+	if (g_feed.st_single < 0)
+	{
+		const char* rule = getenv("OPENPETE_AUDIO_FEED_STRETCH_RULE");
+		g_feed.st_single = rule && !strcmp(rule, "single");
+	}
+	const double x = (double)g_feed.consumed;
+	if (g_feed.st_single && late)
+		mark_lag2(x, PSYX_SPUFEED_ST_BY_LAG);
+	if (!late || guarded)
+	{
+		g_feed.lag_open = 0;
+		return;
+	}
+	if (!g_feed.lag_open)
+	{
+		const int pair = x - g_feed.lag_x0 < FEED_ST_LAG_PAIR;
+		g_feed.lag_open = 1;
+		g_feed.lag_x0 = x;
+		g_feed.lags++;
+		feed_event(PSYX_SPUFEED_EV_LAG, lag);
+		if (pair && !g_feed.st_single)
+			mark_lag2(x, PSYX_SPUFEED_ST_BY_SECOND_LAG);
+	}
+	else if (x - g_feed.lag_x0 >= FEED_ST_LAG_HOLD && !g_feed.st_single)
+		mark_lag2(x, PSYX_SPUFEED_ST_BY_HELD_LAG);
+	if (slipped && !g_feed.st_single)
+		mark_lag2(x, PSYX_SPUFEED_ST_BY_SLIP);
+}
+
 /** @brief Sample the producer's pushed and slipped frames against the device's consumed frames, and refit the producer speed and the drift every FEED_FIT_EVERY wakes once their windows span FEED_SPEED_WIN.
  *
  * Runs at every consumer wake before the producer's requests are applied,
@@ -582,7 +686,12 @@ void update_speed(void)
 	double dslip = behind - g_feed.sp_behind;
 	g_feed.sp_behind = behind;
 	const unsigned long long slips = g_feed.sim_slips.load(std::memory_order_relaxed);
+	const double lag = fmax(g_feed.sim_lag_peak.exchange(0.0, std::memory_order_relaxed), behind - (double)slips);
 	const int slipped = slips != g_feed.sp_slips;
+	/* A hold edge the consumer applies later this wake (apply_requests) also
+	 * guards: the slip the host counts across a release reaches this wake. */
+	const int guarded = g_feed.hold.load(std::memory_order_relaxed) || g_feed.slip_guard
+	                    || g_feed.hold_gen.load(std::memory_order_acquire) != g_feed.hold_seen;
 	if (slipped)
 		feed_event(PSYX_SPUFEED_EV_SLIP, (double)(slips - g_feed.sp_slips));
 	g_feed.sp_slips = slips;
@@ -602,8 +711,10 @@ void update_speed(void)
 	g_feed.slips_used += dslip;
 	if (slipped)
 		refit_drift();
-	if (slipped || behind - (double)slips > FEED_ST_LAG)
+	const int late = slipped || lag > FEED_ST_LAG;
+	if (late)
 		g_feed.st_slip_x = (double)g_feed.consumed;
+	note_lag(late, slipped, lag, guarded);
 	g_feed.cum_p += (double)dpush / g_feed.nominal;
 	g_feed.cum_t += ((double)dpush + dslip * FEED_SLIP_FRAMES) / g_feed.nominal;
 	const double x = (double)g_feed.consumed;
@@ -890,16 +1001,17 @@ void st_fill(void)
 	}
 }
 
-/** @brief Engage or release the stretch from the measured producer speed, and set the engaged stretch rate from the speed and the smoothed depth error. */
+/** @brief Engage or release the stretch from the measured producer speed and the host's second lag, and set the engaged stretch rate from the speed and the smoothed depth error. */
 void st_control(void)
 {
 	const double since_slip = (double)g_feed.consumed - g_feed.st_slip_x;
-	const int slow_now = since_slip < FEED_ST_SLIP_RECENT && g_feed.depth_s < g_feed.target;
+	const double since_lag2 = (double)g_feed.consumed - g_feed.st_lag2_x;
+	const int slow_now = since_lag2 < FEED_ST_SLIP_RECENT && g_feed.depth_s < g_feed.target;
 	if (!g_feed.st_on && (g_feed.speed < FEED_ST_ENGAGE || slow_now))
 	{
 		g_feed.st_on = 1;
 		g_feed.st_engages++;
-		feed_event(PSYX_SPUFEED_EV_STRETCH, 0.0);
+		feed_event(PSYX_SPUFEED_EV_STRETCH, g_feed.speed < FEED_ST_ENGAGE ? PSYX_SPUFEED_ST_BY_SPEED : g_feed.st_lag2_by);
 	}
 	else if (g_feed.st_on && g_feed.speed > FEED_ST_RELEASE && since_slip > FEED_SPEED_WIN)
 	{
@@ -1472,8 +1584,10 @@ extern "C" void PsyX_SPUFeed_SetLog(const char* path)
 	g_feed.log = (path && *path) ? fopen(path, "w") : nullptr;
 	g_feed.log_t0 = SDL_GetTicksNS();
 	g_feed.log_next = 0;
+	const char* every = getenv("OPENPETE_AUDIO_FEED_LOG_EVERY");
+	g_feed.log_every = every ? strtoull(every, nullptr, 10) : 0;
 	if (g_feed.log)
-		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips drift speed nominal behind\n", g_feed.log);
+		fputs("# ms event tag phase hold playing pushed held taken overflow discarded fifo dev consumed data_out silence_out underruns ratio rate slips drift speed nominal behind depth low stretch st_rate value\n", g_feed.log);
 	SDL_UnlockMutex(g_feed.mx);
 }
 
@@ -1510,6 +1624,11 @@ extern "C" void PsyX_SPUFeed_NoteSimSlips(unsigned long long periods)
 extern "C" void PsyX_SPUFeed_NoteSimLag(double periods)
 {
 	g_feed.sim_behind.store(periods, std::memory_order_relaxed);
+	const double lag = periods - (double)g_feed.sim_slips.load(std::memory_order_relaxed);
+	double peak = g_feed.sim_lag_peak.load(std::memory_order_relaxed);
+	while (lag > peak && !g_feed.sim_lag_peak.compare_exchange_weak(peak, lag, std::memory_order_relaxed))
+	{
+	}
 }
 extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 {
@@ -1565,6 +1684,9 @@ extern "C" void PsyX_SPUFeed_GetStats(PsyX_SPUFeed_Stats* out)
 			if (out->st_corr_p50 < 0.0 && acc >= (uint64_t)ceil(0.50 * n)) out->st_corr_p50 = i / 100.0;
 		}
 	}
+	out->lags = g_feed.lags;
+	out->tempo_lo = g_feed.tempo_lo;
+	out->tempo_hi = g_feed.tempo_hi;
 	out->drift = g_feed.drift;
 	out->speed = g_feed.speed;
 	out->drift_fits = g_feed.drift_fits;
