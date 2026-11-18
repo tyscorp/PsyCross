@@ -36,6 +36,15 @@ int g_PsyX_Pad_OverrideActive = 0;
  * LY), 128 = centre. Applied whenever the override is active (the pad is
  * always presented analog). See PsyX_public.h. */
 unsigned char g_PsyX_Pad_AnalogOverride[4] = { 128, 128, 128, 128 };
+/* See PsyX_public.h. NULL: the built-in linear mapping. */
+PsyX_Pad_StickMapFn g_PsyX_Pad_StickMap = NULL;
+}
+
+/* One stick axis value to its PSX byte: the host's response hook when set,
+ * else value / 256 + 128 (rest 128). */
+static u_char PsyX_Pad_StickByte(short value)
+{
+	return g_PsyX_Pad_StickMap ? g_PsyX_Pad_StickMap(value) : (u_char)((value / 256) + 128);
 }
 
 /* See PsyX_public.h. 1 once slot 0 has a registered pad buffer and pad comms
@@ -599,10 +608,10 @@ void PsyX_Pad_UpdateGameControllerInput(SDL_Gamepad* cont, LPPADRAW pad)
 	*(u_short*)pad->buttons = ret;
 
 	// map to range
-	pad->analog[0] = (rightX / 256) + 128;
-	pad->analog[1] = (rightY / 256) + 128;
-	pad->analog[2] = (leftX / 256) + 128;
-	pad->analog[3] = (leftY / 256) + 128;
+	pad->analog[0] = PsyX_Pad_StickByte(rightX);
+	pad->analog[1] = PsyX_Pad_StickByte(rightY);
+	pad->analog[2] = PsyX_Pad_StickByte(leftX);
+	pad->analog[3] = PsyX_Pad_StickByte(leftY);
 }
 
 /* Sample WASD into PSX-style left-stick byte values (centered at 128).

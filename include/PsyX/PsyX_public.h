@@ -148,6 +148,13 @@ extern int							g_PsyX_Pad_OverrideActive;
  * stick, so a digital-only movie just replays with these left at 128 (centre). */
 extern unsigned char				g_PsyX_Pad_AnalogOverride[4];
 
+/* Stick response hook. When set, the live gamepad decode maps each stick
+ * axis value (-32768..32767, after the binding's inversion) to its PSX byte
+ * through this function; NULL keeps the built-in value / 256 + 128. The
+ * host installs it to select a response curve. */
+typedef unsigned char (*PsyX_Pad_StickMapFn)(int value);
+extern PsyX_Pad_StickMapFn g_PsyX_Pad_StickMap;
+
 /* 1 once P1 has a registered pad buffer and pad comms are on. The readbacks
  * below cannot distinguish "no buffer yet" from "genuinely neutral", so anything
  * comparing against them must gate on this first. */
