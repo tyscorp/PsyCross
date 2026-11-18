@@ -40,8 +40,7 @@ target_include_directories(psycross_static PUBLIC "include" "include/psx")
 # slot layout. Sub-pixel precision is carried in the parallel float
 # px/py/pz fields of PGXPVData; the cache hash is keyed on the int16
 # SXY pattern that matches between the GTE emit side and the GPU
-# consumer side. Cache population for gameplay GTE ops is wired in
-# pcsx_redux_compat.h's PGXP_pushSXYZ2s adapter.
+# consumer side.
 target_compile_definitions(psycross_static PUBLIC USE_PGXP=1)
 
 # SDL3 (built from openpete's third_party/SDL submodule). The SDL3::SDL3
