@@ -4,6 +4,7 @@
 #include "psx/libetc.h"
 #include "psx/libmath.h"
 #include "PsyX_SPUAL.h"
+#include "PsyX_SPUEnvelope.h"
 #include "PsyX_SPUFeed.h"
 #include "PsyX_XA.h"
 
@@ -63,317 +64,6 @@ static SDL_Mutex* g_SpuMutex = NULL;
 static int g_spuInit = 0;
 static int s_spuMallocVal = 0;
 
-
-/* The SPU's two level generators, per psx-spx "SPU Volume and ADSR
- * Generator": a voice's ADSR envelope, whose level is the voice's ENVX
- * register, and the sweep of a volume register (a voice's left or right
- * volume, the main left or right volume), whose level is the register's
- * current volume.
- *
- * The SPU owns the clock and the register latches; these functions own the
- * level. The SPU calls, for each 44.1 kHz output sample:
- *   1. PsyX_SPUEnv_Tick for every voice whose phase is not
- *      PSYX_SPU_ENV_OFF, and PsyX_SPUSweep_Tick for every volume register;
- *   2. then PsyX_SPUEnv_KeyOff for a voice whose key-off store came since
- *      the previous sample, then PsyX_SPUEnv_KeyOn for a voice whose key-on
- *      store came since the previous sample.
- * Register writes of the ADSR words and of the volume registers call
- * PsyX_SPUEnv_SetADSR and PsyX_SPUSweep_Write at the store. A voice whose
- * playback head leaves an END block without REPEAT is silenced with
- * PsyX_SPUEnv_Silence. A zero-filled struct is the power-on state: phase
- * off, level 0, register words 0.
- *
- * The struct members after the public ones are the implementation's own;
- * the SPU copies the structs whole into save states and reads the public
- * members only through the functions. */
-
-#include <stdint.h>
-
-
-/** @brief The ADSR phase of a voice envelope. */
-typedef enum
-{
-	PSYX_SPU_ENV_OFF     = 0,
-	PSYX_SPU_ENV_ATTACK  = 1,
-	PSYX_SPU_ENV_DECAY   = 2,
-	PSYX_SPU_ENV_SUSTAIN = 3,
-	PSYX_SPU_ENV_RELEASE = 4
-} PsyX_SPUEnvPhase;
-
-/** @brief One voice's ADSR envelope generator. */
-typedef struct
-{
-	uint16_t adsr1;     /* ADSR register, low halfword, as last written */
-	uint16_t adsr2;     /* ADSR register, high halfword, as last written */
-	int16_t  level;     /* ENVX */
-	uint8_t  phase;     /* PsyX_SPUEnvPhase */
-	uint8_t  impl8;     /* implementation state from here on */
-	uint32_t impl[5];
-} PsyX_SPUEnvelope;
-
-/** @brief The sweep generator of one volume register. */
-typedef struct
-{
-	uint16_t reg;       /* the volume register as last written */
-	int16_t  level;     /* the current volume */
-	uint8_t  sweeping;  /* the register is in sweep mode */
-	uint8_t  impl8[3];  /* implementation state from here on */
-	uint32_t impl[4];
-} PsyX_SPUSweep;
-
-/** @brief Store the ADSR register pair; the envelope uses the words from this store on.
- * @param e The envelope.
- * @param adsr1 Low halfword (1F801C08h + voice * 10h).
- * @param adsr2 High halfword (1F801C0Ah + voice * 10h). */
-static inline void PsyX_SPUEnv_SetADSR(PsyX_SPUEnvelope* e, uint16_t adsr1, uint16_t adsr2);
-
-/** @brief Apply a key-on at the sample it takes effect.
- * @param e The envelope. */
-static inline void PsyX_SPUEnv_KeyOn(PsyX_SPUEnvelope* e);
-
-/** @brief Apply a key-off at the sample it takes effect.
- * @param e The envelope. */
-static inline void PsyX_SPUEnv_KeyOff(PsyX_SPUEnvelope* e);
-
-/** @brief Run the envelope for one 44.1 kHz sample.
- * @param e The envelope; its phase is not PSYX_SPU_ENV_OFF.
- * @return The level after the sample (ENVX). */
-static inline int16_t PsyX_SPUEnv_Tick(PsyX_SPUEnvelope* e);
-
-/** @brief Stop the envelope: phase off, level 0 (the voice's sample ended).
- * @param e The envelope. */
-static inline void PsyX_SPUEnv_Silence(PsyX_SPUEnvelope* e);
-
-/** @brief The envelope's level, the voice's ENVX.
- * @param e The envelope.
- * @return The level. */
-static inline int16_t PsyX_SPUEnv_Level(const PsyX_SPUEnvelope* e);
-
-/** @brief The envelope's ADSR phase.
- * @param e The envelope.
- * @return The phase. */
-static inline PsyX_SPUEnvPhase PsyX_SPUEnv_Phase(const PsyX_SPUEnvelope* e);
-
-/** @brief Store a volume register: direct mode sets the level, sweep mode starts the sweep from the current level.
- * @param s The sweep.
- * @param reg The register value. */
-static inline void PsyX_SPUSweep_Write(PsyX_SPUSweep* s, uint16_t reg);
-
-/** @brief Run the sweep for one 44.1 kHz sample; no change in direct mode.
- * @param s The sweep. */
-static inline void PsyX_SPUSweep_Tick(PsyX_SPUSweep* s);
-
-/** @brief The current volume, the value the register's current-volume read returns.
- * @param s The sweep.
- * @return The level. */
-static inline int16_t PsyX_SPUSweep_Level(const PsyX_SPUSweep* s);
-
-/* PsyX_SPUEnvelope.cpp - the SPU's level generators: a voice's ADSR
- * envelope (ENVX) and the sweep of a volume register (VOLX, MVOLX).
- *
- * Both generators share one stepping rule. A phase or a sweep register
- * gives a 5-bit shift, a 2-bit step value, a linear or exponential mode and
- * a direction. Every 44.1 kHz sample a 16-bit counter gains an increment;
- * when its bit 15 is set the counter clears and the level moves by one
- * step. The shift sizes both: shifts below 11 scale the step up and step
- * every sample, shifts above 11 keep the base step and halve the increment
- * per unit. The exponential increase slows once the level is at 6000h or
- * above; the exponential decrease scales the step by level / 8000h.
- *
- * Measured behaviour the stepping rule alone does not state: a store to
- * either ADSR word clears the step counter, and the new words apply from
- * the next sample in whatever phase the envelope is; a sweep whose
- * direction bit is decrease takes one step and then holds its level. */
-
-namespace {
-
-/** @brief The stepping parameters of one envelope phase or one sweep register. */
-struct StepRule
-{
-	unsigned shift;    /* 0..1Fh */
-	unsigned step;     /* 0..3 */
-	bool exponential;
-	bool decrease;     /* the direction bit */
-	bool negative;     /* the sweep phase bit; false for ADSR phases */
-};
-
-/** @brief Advance a level by one sample under a stepping rule.
- *
- * The counter gains the rule's increment; when its bit 15 sets, the counter
- * clears and the level moves by the step and saturates. A rule whose shift
- * and step bits are all ones never steps.
- * @param r The rule.
- * @param level The level, updated in place.
- * @param counter The step counter, updated in place.
- * @return true when the level stepped this sample. */
-inline bool advance(const StepRule& r, int32_t& level, uint32_t& counter)
-{
-	const bool frozen = ((r.shift << 2) | r.step) == 0x7Fu;
-	int32_t step = 7 - (int32_t)r.step;
-	if (r.decrease != r.negative)
-		step = ~step;                                    /* +7..+4 becomes -8..-5 */
-	step *= (int32_t)1 << (r.shift < 11 ? 11 - r.shift : 0);
-	uint32_t inc = 0x8000u >> (r.shift > 11 ? r.shift - 11 : 0);
-
-	if (r.exponential && !r.decrease && level >= 0x6000)
-	{
-		if (r.shift < 10)
-			step /= 4;
-		else if (r.shift >= 11)
-			inc >>= 2;
-		else
-		{
-			step /= 2;
-			inc >>= 1;
-		}
-	}
-	else if (r.exponential && r.decrease)
-		step = (int32_t)(((int64_t)step * level) >> 15);   /* floor */
-
-	if (!frozen && inc == 0)
-		inc = 1;
-	counter += inc;
-	if ((counter & 0x8000u) == 0)
-		return false;
-	counter = 0;
-
-	int32_t next = level + step;
-	if (!r.decrease)
-		next = next < -0x8000 ? -0x8000 : (next > 0x7FFF ? 0x7FFF : next);
-	else if (r.negative)
-		next = next < -0x8000 ? -0x8000 : (next > 0 ? 0 : next);
-	else if (next < 0)
-		next = 0;
-	level = next;
-	return true;
-}
-
-/** @brief The stepping rule of an envelope's current phase, read from its ADSR words.
- * @param e The envelope; its phase is not off.
- * @return The rule. */
-inline StepRule phase_rule(const PsyX_SPUEnvelope* e)
-{
-	const unsigned a1 = e->adsr1, a2 = e->adsr2;
-	switch (e->phase)
-	{
-	case PSYX_SPU_ENV_ATTACK:
-		return { (a1 >> 10) & 0x1Fu, (a1 >> 8) & 3u, (a1 & 0x8000u) != 0, false, false };
-	case PSYX_SPU_ENV_DECAY:
-		return { (a1 >> 4) & 0xFu, 0u, true, true, false };
-	case PSYX_SPU_ENV_SUSTAIN:
-		return { (a2 >> 8) & 0x1Fu, (a2 >> 6) & 3u, (a2 & 0x8000u) != 0, (a2 & 0x4000u) != 0, false };
-	default:
-		return { a2 & 0x1Fu, 0u, (a2 & 0x20u) != 0, true, false };
-	}
-}
-
-/** @brief The step counter of an envelope.
- * @param e The envelope.
- * @return Its counter word. */
-inline uint32_t& env_counter(PsyX_SPUEnvelope* e)
-{
-	return e->impl[0];
-}
-
-/** @brief The step counter of a sweep.
- * @param s The sweep.
- * @return Its counter word. */
-inline uint32_t& sweep_counter(PsyX_SPUSweep* s)
-{
-	return s->impl[0];
-}
-
-} // namespace
-
-static inline void PsyX_SPUEnv_SetADSR(PsyX_SPUEnvelope* e, uint16_t adsr1, uint16_t adsr2)
-{
-	e->adsr1 = adsr1;
-	e->adsr2 = adsr2;
-	env_counter(e) = 0;
-}
-
-static inline void PsyX_SPUEnv_KeyOn(PsyX_SPUEnvelope* e)
-{
-	e->phase = PSYX_SPU_ENV_ATTACK;
-	e->level = 0;
-	env_counter(e) = 0;
-}
-
-static inline void PsyX_SPUEnv_KeyOff(PsyX_SPUEnvelope* e)
-{
-	if (e->phase == PSYX_SPU_ENV_OFF)
-		return;
-	e->phase = PSYX_SPU_ENV_RELEASE;
-	env_counter(e) = 0;
-}
-
-static inline int16_t PsyX_SPUEnv_Tick(PsyX_SPUEnvelope* e)
-{
-	if (e->phase == PSYX_SPU_ENV_OFF)
-		return e->level;
-	int32_t level = e->level;
-	advance(phase_rule(e), level, env_counter(e));
-	e->level = (int16_t)level;
-
-	if (e->phase == PSYX_SPU_ENV_ATTACK && level >= 0x7FFF)
-	{
-		e->phase = PSYX_SPU_ENV_DECAY;
-		env_counter(e) = 0;
-	}
-	else if (e->phase == PSYX_SPU_ENV_DECAY && level <= (int32_t)(((e->adsr1 & 0xFu) + 1) << 11))
-	{
-		e->phase = PSYX_SPU_ENV_SUSTAIN;
-		env_counter(e) = 0;
-	}
-	return e->level;
-}
-
-static inline void PsyX_SPUEnv_Silence(PsyX_SPUEnvelope* e)
-{
-	e->phase = PSYX_SPU_ENV_OFF;
-	e->level = 0;
-	env_counter(e) = 0;
-}
-
-static inline int16_t PsyX_SPUEnv_Level(const PsyX_SPUEnvelope* e)
-{
-	return e->level;
-}
-
-static inline PsyX_SPUEnvPhase PsyX_SPUEnv_Phase(const PsyX_SPUEnvelope* e)
-{
-	return (PsyX_SPUEnvPhase)e->phase;
-}
-
-static inline void PsyX_SPUSweep_Write(PsyX_SPUSweep* s, uint16_t reg)
-{
-	s->reg = reg;
-	sweep_counter(s) = 0;
-	s->impl8[0] = 0;                             /* not holding */
-	s->sweeping = (reg & 0x8000u) != 0;
-	if (!s->sweeping)
-		s->level = (int16_t)(uint16_t)(reg << 1);   /* bits 0-14 hold the volume / 2 */
-}
-
-static inline void PsyX_SPUSweep_Tick(PsyX_SPUSweep* s)
-{
-	if (!s->sweeping || s->impl8[0])
-		return;
-	const unsigned r = s->reg;
-	const StepRule rule = { (r >> 2) & 0x1Fu, r & 3u, (r & 0x4000u) != 0, (r & 0x2000u) != 0, (r & 0x1000u) != 0 };
-	int32_t level = s->level;
-	const bool stepped = advance(rule, level, sweep_counter(s));
-	s->level = (int16_t)level;
-	if (stepped && rule.decrease)
-		s->impl8[0] = 1;
-}
-
-static inline int16_t PsyX_SPUSweep_Level(const PsyX_SPUSweep* s)
-{
-	return s->level;
-}
-
-
 typedef struct
 {
 	SpuVoiceAttr attr;	// .voice is Id of this channel; attr.loop_addr is the LSAX register
@@ -381,16 +71,14 @@ typedef struct
 	ushort reverb;      // EON bit: the voice also feeds the reverb input
 	int keyed_on;       // 1 once SetKey(SPU_ON,...) fired; cleared by SetKey(SPU_OFF,...)
 
-	// ADSR envelope (ENVX).
-	uint16_t  adsr1;        // ADSR register words as PSYQ packs them
-	uint16_t  adsr2;
-	uint8_t   adsr_phase;   // PsyX_SPUEnvPhase
-	int16_t  adsr_volume;  // current envelope output, ENVX
+	// ADSR envelope: the ADSR register words, the level (ENVX) and phase.
 	PsyX_SPUEnvelope env;
 
-	// 1 between a key-on write and the next output sample: the SPU applies
-	// KON once per sample, after mixing the sample in progress.
+	// Key latches, 1 between a KON or KOFF write and the next output
+	// sample: the SPU applies them once per sample, after the sample in
+	// progress is mixed and its envelope ticked, key-off before key-on.
 	int key_on_pending;
+	int key_off_pending;
 
 	// The voice head, psx-spx "SPU ADPCM Samples" / "SPU ADPCM Pitch": the
 	// block being played, the repeat address register (LSAX, also loaded by
@@ -411,12 +99,9 @@ typedef struct
 	// the instrument (PsyX_SPUAL_GetVoiceHead).
 	int64_t consumed_dec_fp;
 
-	// Voice volume: the registers as written, the current level, and the
-	// sweep envelope a register in sweep mode runs.
-	uint16_t vol_reg[2];
-	int16_t  vol_cur[2];
-	uint8_t  vol_sweep_on[2];
-	PsyX_SPUSweep vol_sweep[2];
+	// Voice volume, left and right: each register as written and its
+	// current level.
+	PsyX_SPUSweep vol[2];
 
 	// Sample override (host replacement PCM): audible only. The PCM lives
 	// in the override pool under ov_serial; the head, the envelope and the
@@ -440,67 +125,6 @@ const int s_spuVoiceCount = 24;
 
 SPUALVoice	g_SpuVoices[s_spuVoiceCount];
 
-// ─── Envelope generator (psx-spx) ──────────────────────────────────
-//
-// Register fields, psx-spx "SPU Volume and ADSR Generator":
-//   ADSR1 bit 15    : attack mode       (0=linear, 1=exponential)
-//   ADSR1 bits 14-10: attack shift      (0..1Fh)
-//   ADSR1 bits  9-8 : attack step       (0..3 = +7,+6,+5,+4)
-//   ADSR1 bits  7-4 : decay shift       (0..0Fh; step fixed -8, mode fixed exponential)
-//   ADSR1 bits  3-0 : sustain level     (level = (N+1)*800h)
-//   ADSR2 bit 15    : sustain mode      (0=linear, 1=exponential)
-//   ADSR2 bit 14    : sustain direction (0=increase, 1=decrease)
-//   ADSR2 bits 12-8 : sustain shift     (0..1Fh)
-//   ADSR2 bits  7-6 : sustain step      (0..3 = +7..+4, or -8..-5 decreasing)
-//   ADSR2 bit  5    : release mode      (0=linear, 1=exponential)
-//   ADSR2 bits  4-0 : release shift     (0..1Fh; step fixed -8)
-
-// ─── Voice ADSR phase machine ──────────────────────────────────────
-
-/* The voice's envelope is the PsyX_SPUEnv generator above. adsr_phase and
- * adsr_volume mirror its phase and level after every call; the voice code
- * stores phase off when a one-shot sample ends, which silences the
- * generator, and writes adsr1/adsr2 from the attribute calls, which are
- * stored before the next sample. A release that reaches level 0 ends in
- * phase off, the state the voice allocation reads as free. */
-static void SPUAL_Voice_EnvPull(SPUALVoice* v)
-{
-	if (v->adsr_phase == PSYX_SPU_ENV_OFF && PsyX_SPUEnv_Phase(&v->env) != PSYX_SPU_ENV_OFF)
-		PsyX_SPUEnv_Silence(&v->env);
-	if (v->env.adsr1 != v->adsr1 || v->env.adsr2 != v->adsr2)
-		PsyX_SPUEnv_SetADSR(&v->env, v->adsr1, v->adsr2);
-}
-
-static void SPUAL_Voice_EnvPush(SPUALVoice* v)
-{
-	if (PsyX_SPUEnv_Phase(&v->env) == PSYX_SPU_ENV_RELEASE && PsyX_SPUEnv_Level(&v->env) == 0)
-		PsyX_SPUEnv_Silence(&v->env);
-	v->adsr_volume = PsyX_SPUEnv_Level(&v->env);
-	v->adsr_phase = (uint8_t)PsyX_SPUEnv_Phase(&v->env);
-}
-
-static void SPUAL_Voice_EnvTick(SPUALVoice* v)
-{
-	SPUAL_Voice_EnvPull(v);
-	PsyX_SPUEnv_Tick(&v->env);
-	SPUAL_Voice_EnvPush(v);
-}
-
-static void SPUAL_Voice_EnvKeyOn(SPUALVoice* v)
-{
-	PsyX_SPUEnv_SetADSR(&v->env, v->adsr1, v->adsr2);
-	PsyX_SPUEnv_KeyOn(&v->env);
-	SPUAL_Voice_EnvPush(v);
-}
-
-static void SPUAL_Voice_EnvKeyOff(SPUALVoice* v)
-{
-	SPUAL_Voice_EnvPull(v);
-	PsyX_SPUEnv_KeyOff(&v->env);
-	SPUAL_Voice_EnvPush(v);
-}
-
-
 // ─── Common registers ──────────────────────────────────────────────
 
 /* The SPU-wide state psx-spx describes beside the voices: main volume (a
@@ -509,10 +133,7 @@ static void SPUAL_Voice_EnvKeyOff(SPUALVoice* v)
  * its buffer address and the 39-tap resampling histories. */
 typedef struct
 {
-	uint16_t mvol_reg[2];
-	int16_t  mvol_cur[2];
-	uint8_t  mvol_sweep_on[2];
-	PsyX_SPUSweep mvol_sweep[2];
+	PsyX_SPUSweep mvol[2];     // main volume, left and right
 
 	int16_t  cd_vol[2];        // AVOLL/AVOLR, plain multipliers
 	uint8_t  cd_enable;        // ATTR bit 0
@@ -538,11 +159,16 @@ typedef struct
 
 static SPUALCommon s_common;
 
+/** @brief Set the SPU-wide state to its power-on values.
+ *
+ * Main volume 3FFFh in direct mode, CD input volume 7FFFh and enabled,
+ * the reverb work area 16 bytes below the top of SPU RAM, noise level 1,
+ * everything else 0. */
 static void SPUAL_Common_Reset(void)
 {
 	memset(&s_common, 0, sizeof(s_common));
-	s_common.mvol_reg[0] = s_common.mvol_reg[1] = 0x3FFF;
-	s_common.mvol_cur[0] = s_common.mvol_cur[1] = 0x7FFE;
+	PsyX_SPUSweep_Write(&s_common.mvol[0], 0x3FFF);
+	PsyX_SPUSweep_Write(&s_common.mvol[1], 0x3FFF);
 	s_common.cd_vol[0] = s_common.cd_vol[1] = 0x7FFF;
 	s_common.cd_enable = 1;
 	s_common.rev_esa = SPU_REALMEMSIZE - 16;
@@ -553,24 +179,6 @@ static void SPUAL_Common_Reset(void)
 static inline int32_t SPUAL_Clamp16(int32_t v)
 {
 	return v < -0x8000 ? -0x8000 : (v > 0x7FFF ? 0x7FFF : v);
-}
-
-/* A volume register's sweep is the PsyX_SPUSweep generator above; cur is
- * the register's current level, sweep_on whether the register is in sweep
- * mode. */
-static void SPUAL_Sweep_Load(uint16_t reg, int16_t* cur, uint8_t* sweep_on, PsyX_SPUSweep* sweep)
-{
-	sweep->level = *cur;
-	PsyX_SPUSweep_Write(sweep, reg);
-	*cur = PsyX_SPUSweep_Level(sweep);
-	*sweep_on = sweep->sweeping;
-}
-
-static void SPUAL_Sweep_Tick(PsyX_SPUSweep* sweep, int16_t* cur)
-{
-	sweep->level = *cur;
-	PsyX_SPUSweep_Tick(sweep);
-	*cur = PsyX_SPUSweep_Level(sweep);
 }
 
 /** @brief The volume register libspu writes for a value and an SpuVoiceAttr/SpuCommonAttr volume mode.
@@ -958,7 +566,7 @@ static void SPUAL_Voice_KeyOn(SPUALVoice* v)
 {
 	const int vi = (int)(v - g_SpuVoices);
 	v->key_on_pending = 0;
-	SPUAL_Voice_EnvKeyOn(v);
+	PsyX_SPUEnv_KeyOn(&v->env);
 	v->cur_addr = v->attr.addr & SPU_ADDR_MASK & ~7u;
 	v->counter = 0;
 	v->consumed_dec_fp = 0;
@@ -1541,13 +1149,15 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
 	if (!SPUAL_Voice_Advance(v, (uint32_t)step))
 	{
 		if (p && v->ov_rings_out)
-			SPUAL_Orphan_Start(v, p, ((int32_t)v->vol_cur[0] * v->adsr_volume) >> 15,
-			                   ((int32_t)v->vol_cur[1] * v->adsr_volume) >> 15);
-		v->adsr_phase = PSYX_SPU_ENV_OFF;
-		v->adsr_volume = 0;
+		{
+			const int32_t envx = PsyX_SPUEnv_Level(&v->env);
+			SPUAL_Orphan_Start(v, p, ((int32_t)PsyX_SPUSweep_Level(&v->vol[0]) * envx) >> 15,
+			                   ((int32_t)PsyX_SPUSweep_Level(&v->vol[1]) * envx) >> 15);
+		}
+		PsyX_SPUEnv_Silence(&v->env);
 		return;
 	}
-	SPUAL_Voice_EnvTick(v);
+	PsyX_SPUEnv_Tick(&v->env);
 }
 
 /** @brief Render one 44.1 kHz stereo frame and advance the SPU by one sample.
@@ -1556,7 +1166,8 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
  * with NON set; the override PCM when one plays), times ENVX SAR 15 (the
  * voice's OUTX), times the current left/right volume SAR 15; summed, and
  * into the reverb input for EON voices. Then the head and envelope step, the
- * volume sweeps run, and a latched key-on applies. The CD input frame
+ * volume sweeps run, and the latched key-off and key-on apply, in the order
+ * PsyX_SPUEnvelope.h gives. The CD input frame
  * (times AVOL SAR 15) and the reverb output join the sum, which saturates
  * to 16 bits and takes the main volume. The accumulator width and the
  * saturation points of the voice sum are not documented; the sum is
@@ -1570,7 +1181,7 @@ static void SPUAL_RenderSample(int16_t* out)
 	for (int i = 0; i < s_spuVoiceCount; i++)
 	{
 		SPUALVoice* v = &g_SpuVoices[i];
-		if (v->adsr_phase != PSYX_SPU_ENV_OFF)
+		if (PsyX_SPUEnv_Phase(&v->env) != PSYX_SPU_ENV_OFF)
 		{
 			int32_t s;
 			const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
@@ -1587,10 +1198,10 @@ static void SPUAL_RenderSample(int16_t* out)
 			}
 			else
 				s = SPUAL_Voice_Gauss(v);
-			s = (s * v->adsr_volume) >> 15;
+			s = (s * PsyX_SPUEnv_Level(&v->env)) >> 15;
 			v->out = (int16_t)s;
-			const int32_t l = (s * v->vol_cur[0]) >> 15;
-			const int32_t r = (s * v->vol_cur[1]) >> 15;
+			const int32_t l = (s * PsyX_SPUSweep_Level(&v->vol[0])) >> 15;
+			const int32_t r = (s * PsyX_SPUSweep_Level(&v->vol[1])) >> 15;
 			sumL += l;
 			sumR += r;
 			if (v->reverb)
@@ -1604,11 +1215,15 @@ static void SPUAL_RenderSample(int16_t* out)
 		else
 			v->out = 0;
 		for (int c = 0; c < 2; c++)
-			if (v->vol_sweep_on[c])
-			{
-				SPUAL_Sweep_Tick(&v->vol_sweep[c], &v->vol_cur[c]);
-				s_featSweep++;
-			}
+		{
+			PsyX_SPUSweep_Tick(&v->vol[c]);
+			s_featSweep += v->vol[c].sweeping;
+		}
+		if (v->key_off_pending)
+		{
+			v->key_off_pending = 0;
+			PsyX_SPUEnv_KeyOff(&v->env);
+		}
 		if (v->key_on_pending)
 			SPUAL_Voice_KeyOn(v);
 	}
@@ -1667,14 +1282,13 @@ static void SPUAL_RenderSample(int16_t* out)
 
 	int32_t hl = 0, hr = 0;
 	SPUAL_Host_Sample(&hl, &hr, s_speculating);
-	out[0] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumL) * s_common.mvol_cur[0]) >> 15) + hl);
-	out[1] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumR) * s_common.mvol_cur[1]) >> 15) + hr);
+	out[0] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumL) * PsyX_SPUSweep_Level(&s_common.mvol[0])) >> 15) + hl);
+	out[1] = (int16_t)SPUAL_Clamp16(SPUAL_Clamp16((SPUAL_Clamp16(sumR) * PsyX_SPUSweep_Level(&s_common.mvol[1])) >> 15) + hr);
 	for (int c = 0; c < 2; c++)
-		if (s_common.mvol_sweep_on[c])
-		{
-			SPUAL_Sweep_Tick(&s_common.mvol_sweep[c], &s_common.mvol_cur[c]);
-			s_featSweep++;
-		}
+	{
+		PsyX_SPUSweep_Tick(&s_common.mvol[c]);
+		s_featSweep += s_common.mvol[c].sweeping;
+	}
 }
 
 // ─── Output sinks: capture ring, speculation buffer, device feed ───
@@ -2165,7 +1779,7 @@ u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 	for (int i = 0; i < s_spuVoiceCount; i++)
 	{
 		SPUALVoice* v = &g_SpuVoices[i];
-		if (v->adsr_phase == PSYX_SPU_ENV_OFF || v->decode_hi <= v->decode_lo ||
+		if (PsyX_SPUEnv_Phase(&v->env) == PSYX_SPU_ENV_OFF || v->decode_hi <= v->decode_lo ||
 		    hi <= v->decode_lo || lo >= v->decode_hi)
 			continue;
 		SPUAL_Voice_SetWindow(v);
@@ -2214,7 +1828,7 @@ extern "C" int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out)
 		return 0;
 	SDL_LockMutex(g_SpuMutex);
 	const SPUALVoice* v = &g_SpuVoices[voice];
-	const int on = v->adsr_phase != PSYX_SPU_ENV_OFF || v->key_on_pending;
+	const int on = PsyX_SPUEnv_Phase(&v->env) != PSYX_SPU_ENV_OFF || v->key_on_pending;
 	if (on)
 	{
 		out->addr = v->attr.addr;
@@ -2260,40 +1874,51 @@ void PsyX_SPUAL_GetVoicePitch(int vNum, u_short* pitch)
 	*pitch = g_SpuVoices[vNum].attr.pitch;
 }
 
-/** @brief Pack the ADSR fields of an SpuVoiceAttr (ar/dr/sr/rr/sl and the a/s/r modes, or raw adsr1/adsr2) into the voice's ADSR1/ADSR2 register words.
+/** @brief Pack the ADSR fields of an SpuVoiceAttr (ar/dr/sr/rr/sl and the a/s/r modes, or raw adsr1/adsr2) into the voice's ADSR1/ADSR2 register words and store them.
+ *
+ * An attribute set without an ADSR field stores nothing; one with any
+ * stores both words, which the envelope uses from the next sample.
  * @param voice The voice.
  * @param a The attribute set. */
 static void SPUAL_PackADSR(SPUALVoice* voice, const SpuVoiceAttr* a)
 {
-	if (a->mask & SPU_VOICE_ADSR_ADSR1) voice->adsr1 = a->adsr1;
-	if (a->mask & SPU_VOICE_ADSR_ADSR2) voice->adsr2 = a->adsr2;
+	const unsigned int kAdsrFields = SPU_VOICE_ADSR_AMODE | SPU_VOICE_ADSR_SMODE | SPU_VOICE_ADSR_RMODE |
+	                                 SPU_VOICE_ADSR_AR | SPU_VOICE_ADSR_DR | SPU_VOICE_ADSR_SR |
+	                                 SPU_VOICE_ADSR_RR | SPU_VOICE_ADSR_SL | SPU_VOICE_ADSR_ADSR1 |
+	                                 SPU_VOICE_ADSR_ADSR2;
+	if ((a->mask & kAdsrFields) == 0)
+		return;
+	uint16_t adsr1 = voice->env.adsr1;
+	uint16_t adsr2 = voice->env.adsr2;
+	if (a->mask & SPU_VOICE_ADSR_ADSR1) adsr1 = a->adsr1;
+	if (a->mask & SPU_VOICE_ADSR_ADSR2) adsr2 = a->adsr2;
 
 	// Attack: only the rate is configurable per-field; SPU_VOICE_ADSR_AMODE
 	// chooses linear vs exponential.
 	if (a->mask & SPU_VOICE_ADSR_AR)
 	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0x7F << 8))
+		adsr1 = (uint16_t)((adsr1 & ~(0x7F << 8))
 		                    | ((a->ar & 0x7F) << 8));
 	}
 	if (a->mask & SPU_VOICE_ADSR_AMODE)
 	{
 		bool exp = (a->a_mode == SPU_VOICE_EXPIncN || a->a_mode == SPU_VOICE_EXPIncR);
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(1u << 15))
+		adsr1 = (uint16_t)((adsr1 & ~(1u << 15))
 		                    | ((exp ? 1u : 0u) << 15));
 	}
 	if (a->mask & SPU_VOICE_ADSR_DR)
 	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~(0xF << 4))
+		adsr1 = (uint16_t)((adsr1 & ~(0xF << 4))
 		                    | ((a->dr & 0xF) << 4));
 	}
 	if (a->mask & SPU_VOICE_ADSR_SL)
 	{
-		voice->adsr1 = (uint16_t)((voice->adsr1 & ~0xF)
+		adsr1 = (uint16_t)((adsr1 & ~0xF)
 		                    | (a->sl & 0xF));
 	}
 	if (a->mask & SPU_VOICE_ADSR_SR)
 	{
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(0x7F << 6))
+		adsr2 = (uint16_t)((adsr2 & ~(0x7F << 6))
 		                    | ((a->sr & 0x7F) << 6));
 	}
 	if (a->mask & SPU_VOICE_ADSR_SMODE)
@@ -2302,22 +1927,23 @@ static void SPUAL_PackADSR(SPUALVoice* voice, const SpuVoiceAttr* a)
 		            a->s_mode == SPU_VOICE_EXPDecN    || a->s_mode == SPU_VOICE_EXPDecR);
 		bool exp = (a->s_mode == SPU_VOICE_EXPIncN || a->s_mode == SPU_VOICE_EXPIncR ||
 		            a->s_mode == SPU_VOICE_EXPDecN || a->s_mode == SPU_VOICE_EXPDecR);
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~((1u << 14) | (1u << 15)))
+		adsr2 = (uint16_t)((adsr2 & ~((1u << 14) | (1u << 15)))
 		                    | ((dec ? 1u : 0u) << 14)
 		                    | ((exp ? 1u : 0u) << 15));
 	}
 	if (a->mask & SPU_VOICE_ADSR_RR)
 	{
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~0x1F)
+		adsr2 = (uint16_t)((adsr2 & ~0x1F)
 		                    | (a->rr & 0x1F));
 	}
 	if (a->mask & SPU_VOICE_ADSR_RMODE)
 	{
 		bool exp = (a->r_mode == SPU_VOICE_EXPDec || a->r_mode == SPU_VOICE_EXPDecR ||
 		            a->r_mode == SPU_VOICE_EXPDecN);
-		voice->adsr2 = (uint16_t)((voice->adsr2 & ~(1u << 5))
+		adsr2 = (uint16_t)((adsr2 & ~(1u << 5))
 		                    | ((exp ? 1u : 0u) << 5));
 	}
+	PsyX_SPUEnv_SetADSR(&voice->env, adsr1, adsr2);
 }
 
 /** @brief Write the attribute set's fields to the voices it names: ADSR, start address, repeat address (LSAX), volumes and pitch.
@@ -2347,22 +1973,20 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 		if (psxAttrib->mask & SPU_VOICE_LSAX)
 		{
 			voice->attr.loop_addr = psxAttrib->loop_addr;
-			if (voice->adsr_phase != PSYX_SPU_ENV_OFF)
+			if (PsyX_SPUEnv_Phase(&voice->env) != PSYX_SPU_ENV_OFF)
 				SPUAL_Voice_SetWindow(voice);
 		}
 		if (psxAttrib->mask & SPU_VOICE_VOLL)
 		{
 			voice->attr.volume.left = psxAttrib->volume.left;
 			const int mode = (psxAttrib->mask & SPU_VOICE_VOLMODEL) ? psxAttrib->volmode.left : 0;
-			voice->vol_reg[0] = SPUAL_Volume_Register(psxAttrib->volume.left, mode);
-			SPUAL_Sweep_Load(voice->vol_reg[0], &voice->vol_cur[0], &voice->vol_sweep_on[0], &voice->vol_sweep[0]);
+			PsyX_SPUSweep_Write(&voice->vol[0], SPUAL_Volume_Register(psxAttrib->volume.left, mode));
 		}
 		if (psxAttrib->mask & SPU_VOICE_VOLR)
 		{
 			voice->attr.volume.right = psxAttrib->volume.right;
 			const int mode = (psxAttrib->mask & SPU_VOICE_VOLMODER) ? psxAttrib->volmode.right : 0;
-			voice->vol_reg[1] = SPUAL_Volume_Register(psxAttrib->volume.right, mode);
-			SPUAL_Sweep_Load(voice->vol_reg[1], &voice->vol_cur[1], &voice->vol_sweep_on[1], &voice->vol_sweep[1]);
+			PsyX_SPUSweep_Write(&voice->vol[1], SPUAL_Volume_Register(psxAttrib->volume.right, mode));
 		}
 		if (psxAttrib->mask & SPU_VOICE_PITCH)
 			voice->attr.pitch = psxAttrib->pitch;
@@ -2372,10 +1996,10 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 
 /** @brief Key the voices of `voice_bit` on or off.
  *
- * A key-on latches until the next output sample (SPUAL_Voice_KeyOn) and,
- * unless the SPU is muted, consults the sample override at the write. A
- * key-off written behind a pending key-on applies the key-on first, then
- * starts the release.
+ * Both latch until the next output sample (SPUAL_RenderSample), which
+ * applies a latched key-off and then a latched key-on; a key-on also
+ * consults the sample override at the write unless the SPU is muted. The
+ * software key flag (keyed_on) changes at the write.
  * @param on_off SPU_ON or SPU_OFF.
  * @param voice_bit Voice mask. */
 void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
@@ -2401,31 +2025,32 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 		}
 		else
 		{
-			if (voice->key_on_pending)
-				SPUAL_Voice_KeyOn(voice);
 			voice->keyed_on = 0;
-			SPUAL_Voice_EnvKeyOff(voice);
+			voice->key_off_pending = 1;
 		}
 	}
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
-// Map ADSR phase + keyed_on to PSX libspu key-status return code.
-// Spyro's spu.c (and many other games) polls this to detect natural
-// sample completion and free voice slots; without correct mapping
-// the 24-voice pool leaks and subsequent sounds drop.
-//   SPU_OFF        = 0  key-off, env-off  (idle / never keyed)
-//   SPU_ON         = 1  key-on,  env-on   (playing)
-//   SPU_OFF_ENV_ON = 2  key-off, env-on   (release fade in progress)
-//   SPU_ON_ENV_OFF = 3  key-on,  env-off  (= SPU_RESET; finished while keyed)
+/** @brief A voice's libspu key status from its ADSR phase and software key flag.
+ *
+ * A latched key-on reports the attack and a latched key-off the release
+ * each starts at the next sample. Games poll the status to detect sample
+ * completion and free voice slots.
+ *   SPU_OFF        = 0  key-off, env-off  (idle / never keyed)
+ *   SPU_ON         = 1  key-on,  env-on   (playing)
+ *   SPU_OFF_ENV_ON = 2  key-off, env-on   (release in progress)
+ *   SPU_ON_ENV_OFF = 3  key-on,  env-off  (= SPU_RESET; finished while keyed)
+ * @param v The voice.
+ * @return The status. */
 static int SPUAL_VoiceKeyStatus(const SPUALVoice* v)
 {
 	if (v->key_on_pending)
 		return SPU_ON;
-	const uint8_t phase = v->adsr_phase;
+	const PsyX_SPUEnvPhase phase = PsyX_SPUEnv_Phase(&v->env);
 	if (phase == PSYX_SPU_ENV_OFF)
 		return v->keyed_on ? SPU_ON_ENV_OFF : SPU_OFF;
-	if (phase == PSYX_SPU_ENV_RELEASE)
+	if (phase == PSYX_SPU_ENV_RELEASE || v->key_off_pending)
 		return SPU_OFF_ENV_ON;
 	return SPU_ON;
 }
@@ -2453,10 +2078,12 @@ void PsyX_SPUAL_GetAllKeysStatus(char* status)
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
-// Envelope level (the voice's ENVX register) of voice `voice`, with its
-// software key flag (set by SetKey on, cleared by SetKey off) in
-// *keyed_on. libspu's key status is computed from these two. 0 with
-// *keyed_on 0 for a voice index out of range.
+/** @brief A voice's envelope level (its ENVX register) and its software key flag, from which libspu computes the key status.
+ *
+ * The key flag is set by SetKey on and cleared by SetKey off at the write.
+ * @param voice Voice index, 0-23.
+ * @param keyed_on Receives the key flag; 0 for an index out of range.
+ * @return ENVX, or 0 for an index out of range. */
 extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
 {
 	*keyed_on = 0;
@@ -2465,7 +2092,7 @@ extern "C" int PsyX_SPUAL_GetVoiceEnvelope(int voice, int* keyed_on)
 	SDL_LockMutex(g_SpuMutex);
 	const SPUALVoice* v = &g_SpuVoices[voice];
 	*keyed_on = v->keyed_on ? 1 : 0;
-	const int envx = v->adsr_volume;
+	const int envx = PsyX_SPUEnv_Level(&v->env);
 	SDL_UnlockMutex(g_SpuMutex);
 	return envx;
 }
@@ -2481,14 +2108,12 @@ extern "C" void PsyX_SPUAL_SetCommonAttr(const SpuCommonAttr* attr)
 	if (attr->mask & SPU_COMMON_MVOLL)
 	{
 		const int mode = (attr->mask & SPU_COMMON_MVOLMODEL) ? attr->mvolmode.left : 0;
-		s_common.mvol_reg[0] = SPUAL_Volume_Register(attr->mvol.left, mode);
-		SPUAL_Sweep_Load(s_common.mvol_reg[0], &s_common.mvol_cur[0], &s_common.mvol_sweep_on[0], &s_common.mvol_sweep[0]);
+		PsyX_SPUSweep_Write(&s_common.mvol[0], SPUAL_Volume_Register(attr->mvol.left, mode));
 	}
 	if (attr->mask & SPU_COMMON_MVOLR)
 	{
 		const int mode = (attr->mask & SPU_COMMON_MVOLMODER) ? attr->mvolmode.right : 0;
-		s_common.mvol_reg[1] = SPUAL_Volume_Register(attr->mvol.right, mode);
-		SPUAL_Sweep_Load(s_common.mvol_reg[1], &s_common.mvol_cur[1], &s_common.mvol_sweep_on[1], &s_common.mvol_sweep[1]);
+		PsyX_SPUSweep_Write(&s_common.mvol[1], SPUAL_Volume_Register(attr->mvol.right, mode));
 	}
 	if (attr->mask & SPU_COMMON_CDVOLL) s_common.cd_vol[0] = attr->cd.volume.left;
 	if (attr->mask & SPU_COMMON_CDVOLR) s_common.cd_vol[1] = attr->cd.volume.right;
@@ -2500,7 +2125,7 @@ extern "C" void PsyX_SPUAL_SetCommonAttr(const SpuCommonAttr* attr)
 /** @brief The SPU main volume as a linear gain: the mean of the current left and right levels over 8000h. */
 extern "C" float PsyX_SPUAL_GetMasterVolume(void)
 {
-	return (float)((int32_t)s_common.mvol_cur[0] + s_common.mvol_cur[1]) / 65536.0f;
+	return (float)((int32_t)PsyX_SPUSweep_Level(&s_common.mvol[0]) + PsyX_SPUSweep_Level(&s_common.mvol[1])) / 65536.0f;
 }
 
 /** @brief Set the reverb master enable (ATTR bit 7). */

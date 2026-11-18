@@ -38,7 +38,7 @@ extern void PsyX_SPUAL_GetAllKeysStatus(char* status);
  * has advanced by, so the state the guest reads back (key status, ENVX)
  * and the mix advance on one clock. The frames go to the device feed and
  * the capture ring, or to the speculation buffer (PsyX_SPUAL_Speculate).
- * The voice envelope follows psx-spx ("SPU Volume and ADSR Generator"). */
+ * The voice envelopes and the volume sweeps are PsyX_SPUEnvelope.h's. */
 extern void PsyX_SPUAL_TickEnvelope(int samples);
 
 /* Speculation: on=1 sends rendered frames to a side buffer (the host has
