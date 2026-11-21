@@ -580,9 +580,9 @@ void Spew_ConDebugSpew(SpewType_t type, char* text)
 
 void PrintMessageToOutput(SpewType_t spewtype, char const* pMsgFormat, va_list args)
 {
-	static char pTempBuffer[4096];
+	thread_local char pTempBuffer[4096];
 	int len = 0;
-	vsprintf(&pTempBuffer[len], pMsgFormat, args);
+	vsnprintf(&pTempBuffer[len], sizeof(pTempBuffer) - len, pMsgFormat, args);
 
 #ifdef WIN32
 	Spew_ConDebugSpew(spewtype, pTempBuffer);
