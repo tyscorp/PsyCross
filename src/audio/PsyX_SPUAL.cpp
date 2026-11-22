@@ -2222,6 +2222,9 @@ extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
 	if (!dst || size != sizeof(SPUALState))
 		return -1;
 	SPUALState* st = (SPUALState*)dst;
+	/* The image is compared byte for byte: zero the padding the member
+	 * copies below leave unwritten (the 4 tail bytes after common). */
+	memset(st, 0, sizeof(*st));
 	SDL_LockMutex(g_SpuMutex);
 	st->writeptr_off = s_SpuMemory.writeptr
 	                 ? (uint32_t)(s_SpuMemory.writeptr - s_SpuMemory.samplemem)
