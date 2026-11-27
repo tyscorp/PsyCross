@@ -68,7 +68,6 @@ GameDebugMouseHandlerFunc	g_dbg_gameDebugMouse = NULL;
 PsyXPostRenderOverlayFunc	g_psyx_postRenderOverlay = NULL;
 float						g_psyx_render_aspect_factor = 1.0f;
 int							g_psyx_present_native_raster = 0;
-int							g_dbg_polygonSelected = 0;
 
 enum EPsxCounters
 {
@@ -1038,49 +1037,6 @@ void PsyX_Sys_DoDebugKeys(int nKey, char down)
 			g_skipSwapInterval = 0;
 	}
 #endif
-
-	if (!down)
-	{
-		switch (nKey)
-		{
-#ifdef _DEBUG
-		case SDL_SCANCODE_F1:
-			g_dbg_wireframeMode ^= 1;
-			eprintwarn("wireframe mode: %d\n", g_dbg_wireframeMode);
-			break;
-
-		case SDL_SCANCODE_F2:
-			g_dbg_texturelessMode ^= 1;
-			eprintwarn("textureless mode: %d\n", g_dbg_texturelessMode);
-			break;
-		case SDL_SCANCODE_UP:
-		case SDL_SCANCODE_DOWN:
-			if (g_dbg_emulatorPaused)
-			{
-				g_dbg_polygonSelected += (nKey == SDL_SCANCODE_UP) ? 3 : -3;
-			}
-			break;
-		case SDL_SCANCODE_F10:
-			eprintwarn("saving VRAM.TGA\n");
-			GR_SaveVRAM("VRAM.TGA", 0, 0, VRAM_WIDTH, VRAM_HEIGHT, 1);
-			break;
-#endif
-		case SDL_SCANCODE_F3:
-			g_cfg_bilinearFiltering ^= 1;
-			eprintwarn("filtering mode: %d\n", g_cfg_bilinearFiltering);
-			break;
-		case SDL_SCANCODE_F4:
-
-			g_activeKeyboardControllers++;
-			g_activeKeyboardControllers = g_activeKeyboardControllers % 4;
-
-			if (g_activeKeyboardControllers == 0)
-				g_activeKeyboardControllers++;
-
-			eprintwarn("Active keyboard controller: %d\n", g_activeKeyboardControllers);
-			break;
-		}
-	}
 }
 
 void PsyX_UpdateInput()

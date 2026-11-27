@@ -824,42 +824,11 @@ void DrawSplit(const GPUDrawSplit& split)
 		GR_PopDebugLabel();
 }
 
-extern int g_dbg_polygonSelected;
-
 //
 // Draws all polygons after AggregatePTAG
 //
 void DrawAllSplits()
 {
-#ifdef _DEBUG
-	if (g_dbg_emulatorPaused)
-	{
-		for (int i = 0; i < 3; i++)
-		{
-			GrVertex* vert = &g_vertexBuffer[g_dbg_polygonSelected + i];
-			vert->r = 255;
-			vert->g = 0;
-			vert->b = 0;
-
-			eprintf("==========================================\n");
-			eprintf("POLYGON: %d\n", g_dbg_polygonSelected);
-#if USE_PGXP
-			eprintf("X: %.2f Y: %.2f\n", (float)vert->x, (float)vert->y);
-			eprintf("U: %.2f V: %.2f\n", (float)vert->u, (float)vert->v);
-			eprintf("TP: %d CLT: %d\n", (int)vert->page, (int)vert->clut);
-#else
-			eprintf("X: %d Y: %d\n", vert->x, vert->y);
-			eprintf("U: %d V: %d\n", vert->u, vert->v);
-			eprintf("TP: %d CLT: %d\n", vert->page, vert->clut);
-#endif
-			
-			eprintf("==========================================\n");
-		}
-
-		PsyX_UpdateInput();
-	}
-#endif // _DEBUG
-
 	// next code ideally should be called before EndScene
 	GR_UpdateVertexBuffer(g_vertexBuffer, g_vertexIndex);
 
