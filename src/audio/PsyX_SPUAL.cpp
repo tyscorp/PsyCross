@@ -8,6 +8,7 @@
 #include "PsyX_SPUFeed.h"
 #include "PsyX_XA.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -2221,17 +2222,21 @@ extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
 {
 	if (!dst || size != sizeof(SPUALState))
 		return -1;
-	SPUALState* st = (SPUALState*)dst;
-	/* The image is compared byte for byte: zero the padding the member
-	 * copies below leave unwritten (the 4 tail bytes after common). */
-	memset(st, 0, sizeof(*st));
+	/* dst carries no alignment (the caller packs the state into a byte
+	 * image), so every member is copied as bytes at its offset. The image
+	 * is compared byte for byte: zero the padding the member copies leave
+	 * unwritten (the 4 tail bytes after common). */
+	unsigned char* d = (unsigned char*)dst;
+	memset(d, 0, sizeof(SPUALState));
 	SDL_LockMutex(g_SpuMutex);
-	st->writeptr_off = s_SpuMemory.writeptr
-	                 ? (uint32_t)(s_SpuMemory.writeptr - s_SpuMemory.samplemem)
-	                 : 0u;
-	st->malloc_val = (uint32_t)s_spuMallocVal;
-	memcpy(st->voices, g_SpuVoices, sizeof(st->voices));
-	memcpy(&st->common, &s_common, sizeof(st->common));
+	const uint32_t writeptr_off = s_SpuMemory.writeptr
+	                            ? (uint32_t)(s_SpuMemory.writeptr - s_SpuMemory.samplemem)
+	                            : 0u;
+	const uint32_t malloc_val = (uint32_t)s_spuMallocVal;
+	memcpy(d + offsetof(SPUALState, writeptr_off), &writeptr_off, sizeof(writeptr_off));
+	memcpy(d + offsetof(SPUALState, malloc_val), &malloc_val, sizeof(malloc_val));
+	memcpy(d + offsetof(SPUALState, voices), g_SpuVoices, sizeof(SPUALState::voices));
+	memcpy(d + offsetof(SPUALState, common), &s_common, sizeof(SPUALState::common));
 	SDL_UnlockMutex(g_SpuMutex);
 	return 0;
 }
@@ -2243,12 +2248,16 @@ extern "C" int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
 {
 	if (!src || size != sizeof(SPUALState))
 		return -1;
-	const SPUALState* st = (const SPUALState*)src;
+	/* src carries no alignment: every member is read as bytes at its offset. */
+	const unsigned char* s = (const unsigned char*)src;
+	uint32_t writeptr_off, malloc_val;
+	memcpy(&writeptr_off, s + offsetof(SPUALState, writeptr_off), sizeof(writeptr_off));
+	memcpy(&malloc_val, s + offsetof(SPUALState, malloc_val), sizeof(malloc_val));
 	SDL_LockMutex(g_SpuMutex);
-	s_SpuMemory.writeptr = s_SpuMemory.samplemem + st->writeptr_off;
-	s_spuMallocVal = (int)st->malloc_val;
-	memcpy(g_SpuVoices, st->voices, sizeof(g_SpuVoices));
-	memcpy(&s_common, &st->common, sizeof(s_common));
+	s_SpuMemory.writeptr = s_SpuMemory.samplemem + writeptr_off;
+	s_spuMallocVal = (int)malloc_val;
+	memcpy(g_SpuVoices, s + offsetof(SPUALState, voices), sizeof(g_SpuVoices));
+	memcpy(&s_common, s + offsetof(SPUALState, common), sizeof(s_common));
 	memset(s_pendingOverride, 0, sizeof(s_pendingOverride));
 	SDL_UnlockMutex(g_SpuMutex);
 	if (!quiet_al)
