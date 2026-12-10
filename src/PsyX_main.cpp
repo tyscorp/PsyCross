@@ -37,6 +37,7 @@
 // further down in this file.
 #include <windows.h>
 #include <pla.h>
+#include <io.h>
 #endif // _WIN32
 
 #ifdef __EMSCRIPTEN__
@@ -569,7 +570,16 @@ void Spew_ConDebugSpew(SpewType_t type, char* text)
 		}
 
 		OutputDebugStringA(text);
-		printf("%s", text);
+
+		// One _write per message: printf("%s") on an unbuffered stdout
+		// (_IONBF, as a host sets for a pipe or file it wants unbuffered)
+		// goes out one character per write under MinGW's ANSI stdio, and a
+		// reader of the pipe receives the message in fragments that
+		// interleave with other writers. The flush first keeps the order of
+		// anything another writer left in a buffered stdout; nothing of the
+		// message stays in a CRT buffer to be lost if the process dies.
+		fflush(stdout);
+		_write(_fileno(stdout), text, (unsigned int)strlen(text));
 
 		Spew_RestoreConsoleTextColor(old);
 	}
