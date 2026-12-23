@@ -41,6 +41,17 @@ extern void PsyX_SPUAL_GetAllKeysStatus(char* status);
  * The voice envelopes and the volume sweeps are PsyX_SPUEnvelope.h's. */
 extern void PsyX_SPUAL_TickEnvelope(int samples);
 
+/** @brief Set the phase of the two-sample grid key-ons are serviced on.
+ *
+ * The grid alternates from the sample stated here; without a call it runs
+ * from PsyX_SPUAL_InitSound, whose first sample services none. Nothing else
+ * changes: a waiting key-on is taken by the next service sample, never by the
+ * sample its write falls in, and a voice past its service keeps its timing.
+ * The phase is part of the saved state, so a restore replaces it.
+ * @param next_services Nonzero when the next sample to be rendered services
+ *        key-ons, 0 when the one after it does. */
+extern void PsyX_SPUAL_SetKeyOnGrid(int next_services);
+
 /* Speculation: on=1 sends rendered frames to a side buffer (the host has
  * saved the SPU state and will restore it or keep it); on=0 ends it. With
  * `commit` set the speculated samples became the timeline and the side
@@ -108,15 +119,15 @@ extern void PsyX_SPUAL_CDInputSetGain(float gain);
 extern void PsyX_SPUAL_CDInputStats(unsigned long long* consumed, unsigned long long* starved);
 
 /* One voice's playback position for an instrument: the head (decoder
- * samples stepped since key-on, the block it is in and the samples into
- * it) and the decode window [decode_lo, decode_hi). */
+ * samples from the start block's first to it, the block it is in and the
+ * samples into it) and the decode window [decode_lo, decode_hi). */
 typedef struct PsyX_SPUAL_VoiceHead {
 	unsigned int addr;          /* start address (SPU RAM bytes) */
 	unsigned int loop_addr;     /* repeat address the game wrote */
 	unsigned int pitch;         /* 4096 = 44.1 kHz */
 	unsigned int decode_lo;     /* decode window, SPU RAM bytes */
 	unsigned int decode_hi;
-	long long    dec;           /* decoder samples consumed since key-on */
+	long long    dec;           /* decoder samples from the start block's first to the head */
 	int          head;          /* 1 head found, 0 sample ended, -1 walk failed */
 	unsigned int head_block;    /* block address of the head (head == 1) */
 	unsigned int head_in_block; /* decoder samples into that block */

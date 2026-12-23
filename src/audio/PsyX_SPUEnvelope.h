@@ -10,10 +10,11 @@
  * The SPU owns the clock and the register latches; these functions own the
  * level. The SPU calls, for each 44.1 kHz output sample:
  *   1. PsyX_SPUEnv_Tick for every voice whose phase is not
- *      PSYX_SPU_ENV_OFF, and PsyX_SPUSweep_Tick for every volume register;
- *   2. then PsyX_SPUEnv_KeyOff for a voice whose key-off store came since
- *      the previous sample, then PsyX_SPUEnv_KeyOn for a voice whose key-on
- *      store came since the previous sample.
+ *      PSYX_SPU_ENV_OFF, except on the three samples after a
+ *      PsyX_SPUEnv_KeyOn, and PsyX_SPUSweep_Tick for every volume register;
+ *   2. then PsyX_SPUEnv_KeyOff for a voice whose key-off applies at this
+ *      sample, then PsyX_SPUEnv_KeyOn for a voice whose key-on is serviced
+ *      at this sample.
  * Register writes of the ADSR words and of the volume registers call
  * PsyX_SPUEnv_SetADSR and PsyX_SPUSweep_Write at the store. A voice whose
  * playback head leaves an END block without REPEAT is silenced with

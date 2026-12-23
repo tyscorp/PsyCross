@@ -75,9 +75,8 @@ typedef struct
 	// ADSR envelope: the ADSR register words, the level (ENVX) and phase.
 	PsyX_SPUEnvelope env;
 
-	// Key latches, 1 between a KON or KOFF write and the next output
-	// sample: the SPU applies them once per sample, after the sample in
-	// progress is mixed and its envelope ticked, key-off before key-on.
+	// Key latches, applied at the end of a sample (SPUAL_Voice_ApplyKeys):
+	// a KeyOnLatch, and 1 between a KOFF write and its application.
 	int key_on_pending;
 	int key_off_pending;
 
@@ -96,8 +95,9 @@ typedef struct
 	uint8_t  endx;          // ENDX: a Loop End block was left since key-on
 	uint8_t  stock_ended;   // the head left an END block without REPEAT since key-on
 	int16_t  out;           // this sample's level after ENVX (PMON source)
-	// Decoder samples the head has advanced since key-on, in 1/4096ths, for
-	// the instrument (PsyX_SPUAL_GetVoiceHead).
+	uint8_t  start_silence; // silent samples left before the keyed-on sound starts; 0 for a playing voice
+	// Decoder samples from the start block's first to the head, loops
+	// unrolled, in 1/4096ths, for the instrument (PsyX_SPUAL_GetVoiceHead).
 	int64_t consumed_dec_fp;
 
 	// Voice volume, left and right: each register as written and its
@@ -108,6 +108,7 @@ typedef struct
 	// in the override pool under ov_serial; the head, the envelope and the
 	// key status keep running on the stock sample in SPU RAM.
 	uint32_t ov_serial;     // 0: no override for this key-on
+	uint32_t ov_pending;    // serial chosen at the latched key-on's write, 0 for none
 	int64_t  ov_pos;        // position in the override PCM, 1/65536 samples
 	int      ov_rings_out;  // the file outlasts the stock sample
 	int      ov_flat;       // play at the file's rate, ignoring the pitch
@@ -121,6 +122,21 @@ typedef struct
 	uint32_t decode_lo;
 	uint32_t decode_hi;
 } SPUALVoice;
+
+/* A latched key-on. The SPU takes key-ons on every other sample
+ * (SPUALCommon::key_on_grid) and never at the end of the sample the write
+ * falls in, so a latch ages once before a service sample takes it. */
+enum KeyOnLatch
+{
+	KEY_ON_NONE = 0,
+	KEY_ON_WRITTEN = 1,  // written since the previous sample
+	KEY_ON_WAITING = 2   // written in an earlier sample; the next service sample takes it
+};
+
+/* Samples between a key-on's service and its first envelope step, and the
+ * source sample the head stands on when the service ends. */
+#define SPUAL_START_SILENCE 3
+#define SPUAL_START_HEAD    (3u << 12)
 
 const int s_spuVoiceCount = 24;
 
@@ -142,6 +158,7 @@ typedef struct
 	uint8_t  reverb_master;    // ATTR bit 7
 	uint8_t  noise_step;       // ATTR bits 9-8
 	uint8_t  noise_shift;      // ATTR bits 13-10
+	uint8_t  key_on_grid;      // 1: the next sample to run services key-ons
 
 	uint32_t pmon;             // PMON0/1
 	uint32_t non;              // NON0/1
@@ -159,6 +176,13 @@ typedef struct
 } SPUALCommon;
 
 static SPUALCommon s_common;
+
+/* The saved state's layout. A member added since states were first written
+ * sits in bytes that were padding, which such a state holds as 0. */
+static_assert(sizeof(SPUALVoice) == 296 && sizeof(SPUALCommon) == 668, "saved state size");
+static_assert(offsetof(SPUALVoice, start_silence) == 186 && offsetof(SPUALVoice, consumed_dec_fp) == 192 &&
+              offsetof(SPUALVoice, ov_pending) == 252 && offsetof(SPUALVoice, ov_pos) == 256 &&
+              offsetof(SPUALCommon, key_on_grid) == 57 && offsetof(SPUALCommon, pmon) == 60, "saved state layout");
 
 /** @brief Set the SPU-wide state to its power-on values.
  *
@@ -281,13 +305,20 @@ static int32_t SPUAL_Voice_Gauss(const SPUALVoice* v)
 
 // ─── Voice head ────────────────────────────────────────────────────
 
-/** @brief Enter the block at the voice's current address: a Loop Start flag copies the address to the repeat register, and the block is decoded after the previous block's last three samples.
+/** @brief Read the header of the block at the voice's current address: a Loop Start flag copies the address to the repeat register.
  * @param v The voice. */
-static void SPUAL_Voice_EnterBlock(SPUALVoice* v)
+static void SPUAL_Voice_ReadHeader(SPUALVoice* v)
 {
 	const uint8_t flags = s_SpuMemory.samplemem[(v->cur_addr & SPU_ADDR_MASK) + 1];
 	if (flags & 0x04)
 		v->attr.loop_addr = v->cur_addr;
+}
+
+/** @brief Enter the block at the voice's current address: read its header and decode it after the previous block's last three samples.
+ * @param v The voice. */
+static void SPUAL_Voice_EnterBlock(SPUALVoice* v)
+{
+	SPUAL_Voice_ReadHeader(v);
 	v->decoded[0] = v->decoded[28];
 	v->decoded[1] = v->decoded[29];
 	v->decoded[2] = v->decoded[30];
@@ -387,7 +418,19 @@ extern "C" void PsyX_SPUAL_SetSampleOverride(PsyX_SPUAL_SampleOverrideFn fn)
 }
 
 #define SPUAL_OV_POOL 48
-typedef struct { uint32_t serial; short* pcm; int count; unsigned int rate; } SPUALOverridePCM;
+struct SPUALOverridePCM
+{
+	uint32_t serial;
+	short* pcm;
+	int count;
+	unsigned int rate;
+	/* The voice's ov_* fields for the key-on that chose the entry. */
+	int rings_out = 0;
+	int flat = 0;
+	int loops = 0;
+	int loop_start = 0;
+	int loop_len = 0;
+};
 static SPUALOverridePCM s_ovPool[SPUAL_OV_POOL];
 static uint32_t s_ovSerial = 0;
 
@@ -411,19 +454,21 @@ static const SPUALOverridePCM* SPUAL_Override_Find(uint32_t serial)
 	return NULL;
 }
 
-/** @brief Whether a voice or a tail plays the pool entry `serial`. */
+/** @brief Whether a voice or a tail plays the pool entry `serial`, or a latched key-on will. */
 static int SPUAL_Override_InUse(uint32_t serial)
 {
 	for (int i = 0; i < s_spuVoiceCount; i++)
-		if (g_SpuVoices[i].ov_serial == serial) return 1;
+		if (g_SpuVoices[i].ov_serial == serial || g_SpuVoices[i].ov_pending == serial) return 1;
 	for (int i = 0; i < SPUAL_ORPHANS; i++)
 		if (s_orphans[i].serial == serial) return 1;
 	return 0;
 }
 
-/** @brief Copy override PCM into the pool, evicting the oldest entry nothing plays.
+/** @brief Copy an override's PCM and playback fields into the pool, evicting the oldest entry nothing plays.
+ * @param ov The override, with rings_out resolved.
+ * @param loops The stock sample loops.
  * @return The new entry's serial, 0 when no entry is free or the copy failed. */
-static uint32_t SPUAL_Override_Store(const short* pcm, int count, unsigned int rate)
+static uint32_t SPUAL_Override_Store(const PsyX_SPUAL_SampleOverride* ov, int loops)
 {
 	int pick = -1;
 	uint32_t oldest = 0xFFFFFFFFu;
@@ -437,14 +482,20 @@ static uint32_t SPUAL_Override_Store(const short* pcm, int count, unsigned int r
 		}
 	}
 	if (pick < 0) return 0;
-	short* buf = (short*)realloc(s_ovPool[pick].pcm, (size_t)count * sizeof(short));
+	SPUALOverridePCM* p = &s_ovPool[pick];
+	short* buf = (short*)realloc(p->pcm, (size_t)ov->count * sizeof(short));
 	if (!buf) return 0;
-	memcpy(buf, pcm, (size_t)count * sizeof(short));
-	s_ovPool[pick].pcm = buf;
-	s_ovPool[pick].count = count;
-	s_ovPool[pick].rate = rate;
-	s_ovPool[pick].serial = ++s_ovSerial;
-	return s_ovPool[pick].serial;
+	memcpy(buf, ov->pcm, (size_t)ov->count * sizeof(short));
+	p->pcm = buf;
+	p->count = ov->count;
+	p->rate = ov->rate;
+	p->rings_out = ov->rings_out;
+	p->flat = ov->flat ? 1 : 0;
+	p->loops = loops;
+	p->loop_start = ov->loop_start;
+	p->loop_len = ov->loop_len;
+	p->serial = ++s_ovSerial;
+	return p->serial;
 }
 
 /** @brief The override step per output sample in 1/65536 samples of the override PCM: the file's rate over 44100, times pitch/1000h unless flat. */
@@ -550,41 +601,61 @@ static void SPUAL_Orphan_Start(SPUALVoice* v, const SPUALOverridePCM* p, int32_t
 
 // ─── Voice key on / off ────────────────────────────────────────────
 
-static uint32_t s_pendingOverride[24];   // override serial chosen at the key-on write
-static int s_pendingRingsOut[24], s_pendingFlat[24], s_pendingLoops[24];
-static int s_pendingLoopStart[24], s_pendingLoopLen[24];
-
-/** @brief Apply a latched key-on: restart the envelope in attack from 0 and the head at the start address.
+/** @brief Service a latched key-on: the envelope restarts in attack from 0 and the head goes to the start address, silent for the next SPUAL_START_SILENCE samples.
  *
- * Runs at the first output-sample boundary after the key-on write (psx-spx,
- * SPU Voice Flags: KON starts the ADSR from 0 and copies the start address
- * to the current address, in the register's 8-byte units; the SPU samples
- * the register once per 44.1 kHz sample, so a write takes effect after the
- * sample being mixed). ENDX
+ * psx-spx, SPU Voice Flags: KON starts the ADSR from 0 and copies the start
+ * address to the current address, in the register's 8-byte units. ENDX
  * clears; the decoder history and the interpolation samples start at 0.
+ * The block's data is decoded here; its header is read here and on each of
+ * the next two samples (SPUAL_Voice_StartSample).
  * @param v The voice. */
 static void SPUAL_Voice_KeyOn(SPUALVoice* v)
 {
-	const int vi = (int)(v - g_SpuVoices);
-	v->key_on_pending = 0;
+	v->key_on_pending = KEY_ON_NONE;
 	PsyX_SPUEnv_KeyOn(&v->env);
+	v->start_silence = SPUAL_START_SILENCE;
 	v->cur_addr = v->attr.addr & SPU_ADDR_MASK & ~7u;
-	v->counter = 0;
-	v->consumed_dec_fp = 0;
+	v->counter = SPUAL_START_HEAD;
+	v->consumed_dec_fp = SPUAL_START_HEAD;
 	v->endx = 0;
 	v->stock_ended = 0;
 	v->adpcm_old = v->adpcm_older = 0;
 	memset(v->decoded, 0, sizeof(v->decoded));
 	SPUAL_Voice_EnterBlock(v);
 	SPUAL_Voice_SetWindow(v);
-	v->ov_serial = s_pendingOverride[vi];
-	v->ov_rings_out = s_pendingRingsOut[vi];
-	v->ov_flat = s_pendingFlat[vi];
-	v->ov_loops = s_pendingLoops[vi];
-	v->ov_loop_start = s_pendingLoopStart[vi];
-	v->ov_loop_len = s_pendingLoopLen[vi];
+	const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_pending);
+	v->ov_serial = p ? v->ov_pending : 0;
+	v->ov_rings_out = p ? p->rings_out : 0;
+	v->ov_flat = p ? p->flat : 0;
+	v->ov_loops = p ? p->loops : 0;
+	v->ov_loop_start = p ? p->loop_start : 0;
+	v->ov_loop_len = p ? p->loop_len : 0;
 	v->ov_pos = 0;
-	s_pendingOverride[vi] = 0;
+	v->ov_pending = 0;
+}
+
+/** @brief Apply the voice's key latches at the end of a sample: a key-off, then a key-on when it may be serviced.
+ *
+ * A key-off acts on the sound the voice plays, except that one found beside
+ * a waiting key-on was written after it and is held for the new sound: it
+ * then applies at the end of the sample after the service. A second key-on
+ * write makes the latch KEY_ON_WRITTEN again, which restarts the wait and
+ * releases a held key-off to the sound still playing. Which sound a key-off
+ * reaches while a key-on waits, and the restart of the wait, are not
+ * measured on hardware.
+ * @param v The voice.
+ * @param service The sample services key-ons. */
+static void SPUAL_Voice_ApplyKeys(SPUALVoice* v, int service)
+{
+	if (v->key_off_pending && v->key_on_pending != KEY_ON_WAITING)
+	{
+		v->key_off_pending = 0;
+		PsyX_SPUEnv_KeyOff(&v->env);
+	}
+	if (v->key_on_pending == KEY_ON_WRITTEN)
+		v->key_on_pending = KEY_ON_WAITING;
+	else if (v->key_on_pending && service)
+		SPUAL_Voice_KeyOn(v);
 }
 
 /** @brief Consult the sample override for a key-on write of voice `vi` at its current start address, latching its answer for the key-on.
@@ -598,7 +669,7 @@ static void SPUAL_Voice_KeyOn(SPUALVoice* v)
 static void SPUAL_Override_Consult(int vi)
 {
 	SPUALVoice* v = &g_SpuVoices[vi];
-	s_pendingOverride[vi] = 0;
+	v->ov_pending = 0;
 	if (!s_sampleOverride) return;
 	const uint32_t addr = v->attr.addr;
 	int avail = SPU_REALMEMSIZE - (int)addr;
@@ -614,12 +685,7 @@ static void SPUAL_Override_Consult(int vi)
 		return;
 	const long long stock_wall = ((long long)count * ov.rate + 44099) / 44100;
 	ov.rings_out = (!loops && ov.count > stock_wall) ? 1 : 0;
-	s_pendingOverride[vi] = SPUAL_Override_Store(ov.pcm, ov.count, ov.rate);
-	s_pendingRingsOut[vi] = ov.rings_out;
-	s_pendingFlat[vi] = ov.flat ? 1 : 0;
-	s_pendingLoops[vi] = loops;
-	s_pendingLoopStart[vi] = ov.loop_start;
-	s_pendingLoopLen[vi] = ov.loop_len;
+	v->ov_pending = SPUAL_Override_Store(&ov, loops);
 	if (ov.done) ov.done(&ov);
 }
 
@@ -1119,15 +1185,15 @@ static void SPUAL_Host_SpecEnd(int commit)
 	s_hsSpecRead = 0;
 }
 
-/** @brief Advance a running voice by one output sample: the head by its pitch step, then the envelope; the voice ends with ENVX 0 when the head leaves an END block without REPEAT.
+/** @brief The voice's pitch step for this sample, 0..4000h.
  *
  * psx-spx "Pitch Counter": Step = VxPitch; with PMON set (voice > 0) Step =
  * (SignExpand16(Step) * (VxOUTX(x-1) + 8000h)) SAR 15 AND FFFFh; a step
- * above 3FFFh is 4000h. A voice ending with a ring-out override hands the
- * rest of its PCM to a tail first.
- * @param v The voice; its phase is not Off.
- * @param vi Its index. */
-static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
+ * above 3FFFh is 4000h.
+ * @param v The voice.
+ * @param vi Its index; the voice before it has put out this sample.
+ * @return The step in 1/4096 source samples. */
+static int32_t SPUAL_Voice_PitchStep(const SPUALVoice* v, int vi)
 {
 	int32_t step = v->attr.pitch & 0xFFFF;
 	if (vi > 0 && (s_common.pmon & (1u << vi)))
@@ -1138,8 +1204,42 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
 		step &= 0xFFFF;
 		s_featPmon++;
 	}
-	if (step > 0x3FFF)
-		step = 0x4000;
+	return step > 0x3FFF ? 0x4000 : step;
+}
+
+/** @brief Run a keyed-on voice through one of the silent samples before its sound: output 0, the envelope and the override held.
+ *
+ * The first two read the start block's header again, so a repeat address
+ * written before them gives way to a Loop Start flag there. The last moves
+ * the head by the pitch step in force on it; the head stands at most seven
+ * source samples into the block, so it never leaves it.
+ * @param v The voice; start_silence is above 0.
+ * @param vi Its index. */
+static void SPUAL_Voice_StartSample(SPUALVoice* v, int vi)
+{
+	v->out = 0;
+	if (--v->start_silence == 0)
+	{
+		const int32_t step = SPUAL_Voice_PitchStep(v, vi);
+		v->counter += (uint32_t)step;
+		v->consumed_dec_fp += step;
+		return;
+	}
+	const uint32_t repeat = v->attr.loop_addr;
+	SPUAL_Voice_ReadHeader(v);
+	if (v->attr.loop_addr != repeat)
+		SPUAL_Voice_SetWindow(v);
+}
+
+/** @brief Advance a running voice by one output sample: the head by its pitch step, then the envelope; the voice ends with ENVX 0 when the head leaves an END block without REPEAT.
+ *
+ * A voice ending with a ring-out override hands the rest of its PCM to a
+ * tail first.
+ * @param v The voice; its phase is not Off.
+ * @param vi Its index. */
+static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
+{
+	const int32_t step = SPUAL_Voice_PitchStep(v, vi);
 	v->consumed_dec_fp += step;
 	const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
 	if (p)
@@ -1167,22 +1267,28 @@ static void SPUAL_Voice_Step(SPUALVoice* v, int vi)
  * with NON set; the override PCM when one plays), times ENVX SAR 15 (the
  * voice's OUTX), times the current left/right volume SAR 15; summed, and
  * into the reverb input for EON voices. Then the head and envelope step, the
- * volume sweeps run, and the latched key-off and key-on apply, in the order
- * PsyX_SPUEnvelope.h gives. The CD input frame
- * (times AVOL SAR 15) and the reverb output join the sum, which saturates
- * to 16 bits and takes the main volume. The accumulator width and the
- * saturation points of the voice sum are not documented; the sum is
- * 32-bit and saturates once. The host inputs (PsyX_SPUAL_Host*) add after
- * the main volume, and the frame saturates again.
+ * volume sweeps run, and the key latches apply (SPUAL_Voice_ApplyKeys). A
+ * voice between a key-on's service and its sound puts out 0
+ * (SPUAL_Voice_StartSample). Key-ons are serviced on every other sample;
+ * that the first sample after power-on is not one of them is not measured
+ * on hardware. The CD input frame (times AVOL SAR 15) and the reverb output
+ * join the sum, which saturates to 16 bits and takes the main volume. The
+ * accumulator width and the saturation points of the voice sum are not
+ * documented; the sum is 32-bit and saturates once. The host inputs
+ * (PsyX_SPUAL_Host*) add after the main volume, and the frame saturates again.
  * @param out Receives the left and right sample. */
 static void SPUAL_RenderSample(int16_t* out)
 {
 	SPUAL_Noise_Tick();
+	const int service = s_common.key_on_grid;
+	s_common.key_on_grid ^= 1;
 	int32_t sumL = 0, sumR = 0, revL = 0, revR = 0;
 	for (int i = 0; i < s_spuVoiceCount; i++)
 	{
 		SPUALVoice* v = &g_SpuVoices[i];
-		if (PsyX_SPUEnv_Phase(&v->env) != PSYX_SPU_ENV_OFF)
+		if (v->start_silence)
+			SPUAL_Voice_StartSample(v, i);
+		else if (PsyX_SPUEnv_Phase(&v->env) != PSYX_SPU_ENV_OFF)
 		{
 			int32_t s;
 			const SPUALOverridePCM* p = SPUAL_Override_Find(v->ov_serial);
@@ -1220,13 +1326,8 @@ static void SPUAL_RenderSample(int16_t* out)
 			PsyX_SPUSweep_Tick(&v->vol[c]);
 			s_featSweep += v->vol[c].sweeping;
 		}
-		if (v->key_off_pending)
-		{
-			v->key_off_pending = 0;
-			PsyX_SPUEnv_KeyOff(&v->env);
-		}
-		if (v->key_on_pending)
-			SPUAL_Voice_KeyOn(v);
+		if (v->key_off_pending | v->key_on_pending)
+			SPUAL_Voice_ApplyKeys(v, service);
 	}
 
 	{
@@ -1818,8 +1919,8 @@ extern "C" const u_char* PsyX_SPUAL_MemPtr(unsigned int* size_out)
 /** @brief Report one voice's guest head for an instrument.
  *
  * The head is the live block address and pitch counter; `dec` counts the
- * decoder samples stepped since key-on. There is no per-voice device
- * source: al_state is 0 and al_offset -1. Nothing is changed.
+ * decoder samples from the start block's first to the head. There is no
+ * per-voice device source: al_state is 0 and al_offset -1. Nothing is changed.
  * @param voice Voice index, 0-23.
  * @param out Receives the fields when the voice's envelope runs.
  * @return 1 when the voice's envelope runs or a key-on is pending, else 0. */
@@ -1841,7 +1942,7 @@ extern "C" int PsyX_SPUAL_GetVoiceHead(int voice, PsyX_SPUAL_VoiceHead* out)
 		out->head = 1;
 		out->head_block = v->cur_addr;
 		out->head_in_block = v->counter >> 12;
-		out->key_on_pending = v->key_on_pending;
+		out->key_on_pending = v->key_on_pending != KEY_ON_NONE;
 		out->al_state = 0;
 		out->al_offset = -1;
 	}
@@ -1997,10 +2098,10 @@ void PsyX_SPUAL_SetVoiceAttr(SpuVoiceAttr* psxAttrib)
 
 /** @brief Key the voices of `voice_bit` on or off.
  *
- * Both latch until the next output sample (SPUAL_RenderSample), which
- * applies a latched key-off and then a latched key-on; a key-on also
- * consults the sample override at the write unless the SPU is muted. The
- * software key flag (keyed_on) changes at the write.
+ * Both latch until the end of an output sample applies them
+ * (SPUAL_Voice_ApplyKeys); a key-on also consults the sample override at the
+ * write unless the SPU is muted. The software key flag (keyed_on) changes at
+ * the write.
  * @param on_off SPU_ON or SPU_OFF.
  * @param voice_bit Voice mask. */
 void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
@@ -2018,11 +2119,11 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 		if (on_off)
 		{
 			voice->keyed_on = 1;
-			voice->key_on_pending = 1;
+			voice->key_on_pending = KEY_ON_WRITTEN;
 			if (!g_SPUMuted)
 				SPUAL_Override_Consult(i);
 			else
-				s_pendingOverride[i] = 0;
+				voice->ov_pending = 0;
 		}
 		else
 		{
@@ -2033,11 +2134,18 @@ void PsyX_SPUAL_SetKey(int on_off, u_int voice_bit)
 	SDL_UnlockMutex(g_SpuMutex);
 }
 
+extern "C" void PsyX_SPUAL_SetKeyOnGrid(int next_services)
+{
+	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
+	s_common.key_on_grid = next_services ? 1 : 0;
+	if (g_SpuMutex) SDL_UnlockMutex(g_SpuMutex);
+}
+
 /** @brief A voice's libspu key status from its ADSR phase and software key flag.
  *
- * A latched key-on reports the attack and a latched key-off the release
- * each starts at the next sample. Games poll the status to detect sample
- * completion and free voice slots.
+ * A latched key-on reports the attack it will start, also with a key-off
+ * held beside it; a latched key-off alone reports the release. Games poll
+ * the status to detect sample completion and free voice slots.
  *   SPU_OFF        = 0  key-off, env-off  (idle / never keyed)
  *   SPU_ON         = 1  key-on,  env-on   (playing)
  *   SPU_OFF_ENV_ON = 2  key-off, env-on   (release in progress)
@@ -2258,7 +2366,6 @@ extern "C" int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
 	s_spuMallocVal = (int)malloc_val;
 	memcpy(g_SpuVoices, s + offsetof(SPUALState, voices), sizeof(g_SpuVoices));
 	memcpy(&s_common, s + offsetof(SPUALState, common), sizeof(s_common));
-	memset(s_pendingOverride, 0, sizeof(s_pendingOverride));
 	SDL_UnlockMutex(g_SpuMutex);
 	if (!quiet_al)
 		PsyX_SPUAL_StopOrphans();
