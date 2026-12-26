@@ -456,7 +456,7 @@ void PsyX_Log_Initialise()
 
 void PsyX_Log_Finalise()
 {
-	PsyX_Log_Warning("---- LOG CLOSED ----\n");
+	PsyX_Log_Info("---- LOG CLOSED ----\n");
 
 	if (g_logStream)
 		fclose(g_logStream);
@@ -587,11 +587,26 @@ void Spew_ConDebugSpew(SpewType_t type, char* text)
 }
 #endif
 
+static PsyX_LogSink g_logSink = NULL;
+
+void PsyX_Log_SetSink(PsyX_LogSink sink)
+{
+	g_logSink = sink;
+}
+
 void PrintMessageToOutput(SpewType_t spewtype, char const* pMsgFormat, va_list args)
 {
 	thread_local char pTempBuffer[4096];
 	int len = 0;
 	vsnprintf(&pTempBuffer[len], sizeof(pTempBuffer) - len, pMsgFormat, args);
+
+	if (g_logSink && (spewtype == SPEW_WARNING || spewtype == SPEW_ERROR))
+	{
+		g_logSink(spewtype == SPEW_ERROR, pTempBuffer);
+		if (g_logStream)
+			fprintf(g_logStream, "%s", pTempBuffer);
+		return;
+	}
 
 #ifdef WIN32
 	Spew_ConDebugSpew(spewtype, pTempBuffer);

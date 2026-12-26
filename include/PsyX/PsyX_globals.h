@@ -28,6 +28,16 @@ extern void PsyX_Log_Warning(const char* fmt, ...);
 extern void PsyX_Log_Error(const char* fmt, ...);
 extern void PsyX_Log_Success(const char* fmt, ...);
 
+/** @brief Receives a warning or an error PsyCross logs, in place of the console.
+ * @param is_error 1 for an error, 0 for a warning.
+ * @param text The message as formatted, its line end included; valid during the call. */
+typedef void (*PsyX_LogSink)(int is_error, const char* text);
+/** @brief Give PsyCross's warnings and errors to the host's own log; other messages stay on the console.
+ *
+ * Any thread that logs calls the sink. Set before PsyX_Initialise.
+ * @param sink The function, or NULL for the console. */
+extern void PsyX_Log_SetSink(PsyX_LogSink sink);
+
 #if defined(_LANGUAGE_C_PLUS_PLUS)||defined(__cplusplus)||defined(c_plusplus)
 }
 #endif
