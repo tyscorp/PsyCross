@@ -432,7 +432,7 @@ struct SPUALOverridePCM
 	int loop_len = 0;
 };
 static SPUALOverridePCM s_ovPool[SPUAL_OV_POOL];
-static uint32_t s_ovSerial = 0;
+static uint32_t s_ovSerial = 0;   // the last serial given; 0 until the first
 
 /* Ring-out tails. A replacement longer than the stock sample must not
  * change when the game learns the sound ended (that tick is game state):
@@ -494,6 +494,15 @@ static uint32_t SPUAL_Override_Store(const PsyX_SPUAL_SampleOverride* ov, int lo
 	p->loops = loops;
 	p->loop_start = ov->loop_start;
 	p->loop_len = ov->loop_len;
+	/* A state file outlives the process, and a voice in it names its PCM by
+	 * serial: the count starts at a value of the process's own, above every
+	 * count from 0, so a later process does not answer with other PCM. */
+	if (s_ovSerial == 0)
+	{
+		SDL_Time now = 0;
+		SDL_GetCurrentTime(&now);
+		s_ovSerial = 0x40000000u | ((uint32_t)((uint64_t)now * 0x9E3779B97F4A7C15ull >> 34) & 0x3FFFFFFFu);
+	}
 	p->serial = ++s_ovSerial;
 	return p->serial;
 }
