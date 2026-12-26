@@ -1860,7 +1860,7 @@ u_int PsyX_SPUAL_SetTransferStartAddr(u_int addr)
  * re-derived for the instrument.
  * @param addr Source bytes.
  * @param size Byte count.
- * @return size. */
+ * @return size, or 0 when the bytes would pass the end of the block that backs SPU RAM and none was copied. */
 u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 {
 	volatile int wptr_ofs = s_SpuMemory.writeptr - s_SpuMemory.samplemem;
@@ -1869,7 +1869,8 @@ u_int PsyX_SPUAL_Write(u_char* addr, u_int size)
 	{
 		eprintf("SPU WARNING: SpuWrite exceeded SPU_REALMEMSIZE by %d bytes!\n", wptr_ofs + size - SPU_REALMEMSIZE);
 	}
-	assert(size > 0 && wptr_ofs + size < SPU_MEMSIZE);
+	if (size == 0 || size > SPU_MEMSIZE || wptr_ofs + size > SPU_MEMSIZE)
+		return 0;
 
 	if (g_SpuMutex) SDL_LockMutex(g_SpuMutex);
 	memcpy(s_SpuMemory.writeptr, addr, size);
@@ -1899,7 +1900,8 @@ u_int PsyX_SPUAL_Read(u_char* addr, u_int size)
 	{
 		eprintf("SPU WARNING: SpuRead exceeded SPU_REALMEMSIZE by %d bytes!\n", rptr_ofs + size - SPU_REALMEMSIZE);
 	}
-	assert(size > 0 && rptr_ofs + size < SPU_MEMSIZE);
+	if (size == 0 || size > SPU_MEMSIZE || rptr_ofs + size > SPU_MEMSIZE)
+		return 0;
 
 	memcpy(addr, s_SpuMemory.writeptr, size);
 	s_SpuMemory.writeptr += size;
@@ -2347,6 +2349,40 @@ extern "C" int PsyX_SPUAL_SnapshotState(void* dst, unsigned int size)
 	memcpy(d + offsetof(SPUALState, common), &s_common, sizeof(SPUALState::common));
 	SDL_UnlockMutex(g_SpuMutex);
 	return 0;
+}
+
+/** @brief The first field of an exported state whose value would take the SPU outside its memory, or NULL when there is none.
+ *
+ * Checked are the values used without a mask: the transfer address, which
+ * SpuSetTransferStartAddr takes up to the end of the 2 MB block that backs
+ * the SPU's 512 KB and a transfer moves no further; a
+ * voice's pitch counter, which between samples stands below 28 << 12 and
+ * indexes the decoded block; its start address, walked as a signed offset;
+ * the start of the reverb work area; and the noise shift. Everything else
+ * is masked, compared or harmless at each use.
+ * @param src The state, unaligned.
+ * @param size Its size.
+ * @return The field's name, or NULL. */
+extern "C" const char* PsyX_SPUAL_CheckState(const void* src, unsigned int size)
+{
+	if (!src || size != sizeof(SPUALState))
+		return "size";
+	const unsigned char* s = (const unsigned char*)src;
+	uint32_t writeptr_off;
+	memcpy(&writeptr_off, s + offsetof(SPUALState, writeptr_off), sizeof(writeptr_off));
+	if (writeptr_off > SPU_MEMSIZE) return "transfer address";
+	for (int i = 0; i < s_spuVoiceCount; i++)
+	{
+		SPUALVoice v;
+		memcpy(&v, s + offsetof(SPUALState, voices) + (size_t)i * sizeof v, sizeof v);
+		if ((v.counter >> 12) >= 28) return "voice counter";
+		if (v.attr.addr > 0x7FFFFFFFu) return "voice start address";
+	}
+	SPUALCommon c;
+	memcpy(&c, s + offsetof(SPUALState, common), sizeof c);
+	if (c.rev_esa >= SPU_REALMEMSIZE) return "reverb work area";
+	if (c.noise_shift > 15) return "noise shift";
+	return NULL;
 }
 
 /** @brief Restore the SPU state; quiet_al=1 (a same-timeline restore such as runahead's) keeps the ring-out tails, else they stop.

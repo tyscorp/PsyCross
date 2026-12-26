@@ -156,6 +156,11 @@ extern int PsyX_SPUAL_RestoreState(const void* src, unsigned int size);
 extern int PsyX_SPUAL_RestoreStateEx(const void* src, unsigned int size,
                                      int quiet_al);
 extern unsigned int PsyX_SPUAL_MemSize(void);
+/* Whether an exported state holds only values the SPU can hold, for a state
+ * that comes from a file: NULL when it does, else the name of the first field
+ * that does not. RestoreState applies what it is given; an address or a head
+ * outside its range would index host memory. */
+extern const char* PsyX_SPUAL_CheckState(const void* src, unsigned int size);
 
 /* Host-side sample tools over caller-owned SPU-ADPCM bytes: the voice
  * path's own END-flag walk and decoder. Length = bytes up to and
