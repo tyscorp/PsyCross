@@ -2248,6 +2248,14 @@ extern "C" float PsyX_SPUAL_GetMasterVolume(void)
 	return (float)((int32_t)PsyX_SPUSweep_Level(&s_common.mvol[0]) + PsyX_SPUSweep_Level(&s_common.mvol[1])) / 65536.0f;
 }
 
+/** @brief The CD input volume as a linear gain: the mean of AVOLL and AVOLR over 8000h, a negative one taken as 0. */
+extern "C" float PsyX_SPUAL_GetCDVolume(void)
+{
+	const int l = s_common.cd_vol[0] > 0 ? s_common.cd_vol[0] : 0;
+	const int r = s_common.cd_vol[1] > 0 ? s_common.cd_vol[1] : 0;
+	return (float)((l + r) / 2) / 32768.0f;
+}
+
 /** @brief Set the reverb master enable (ATTR bit 7). */
 int PsyX_SPUAL_SetReverb(int on_off)
 {

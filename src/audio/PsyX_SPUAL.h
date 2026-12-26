@@ -91,6 +91,7 @@ extern void PsyX_SPUAL_HostStats(unsigned long long* plays, unsigned long long* 
                                  unsigned long long* stream_frames);
 /* Main volume as a linear gain (current levels, full scale 8000h). */
 extern float PsyX_SPUAL_GetMasterVolume(void);
+extern float PsyX_SPUAL_GetCDVolume(void);
 /* Reverb unit registers: the 32 at 1F801DC0h..1F801DFEh in order, EVOLL,
  * EVOLR, and ESA in 8-byte units. */
 extern void PsyX_SPUAL_SetReverbRegisters(const unsigned short* regs32, short evol_l,
