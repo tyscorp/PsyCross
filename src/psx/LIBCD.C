@@ -474,6 +474,7 @@ int CdControl(u_char com, u_char * param, u_char * result)
 		break;
 	case CdlNop:
 	case CdlPause:
+	case CdlSeekP:	/* the host places the head */
 	case CdlStandby:
 	case CdlStop:
 	case CdlMute:
@@ -531,6 +532,7 @@ int CdControlB(u_char com, u_char* param, u_char* result)
 	}
 	case CdlNop:
 	case CdlPause:
+	case CdlSeekP:	/* the host places the head */
 	case CdlStandby:
 	case CdlStop:
 	case CdlMute:
