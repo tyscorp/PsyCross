@@ -1615,7 +1615,7 @@ enum
 	SPUAL_DEV_IDLE = 0,     // no open started, or shut down
 	SPUAL_DEV_OPENING,      // the opener thread is running
 	SPUAL_DEV_READY,        // device and context published
-	SPUAL_DEV_FAILED        // the open failed; output stays off
+	SPUAL_DEV_FAILED        // no device, or the open failed; output stays off
 };
 
 static SDL_Mutex*  s_alMx = NULL;
@@ -1634,32 +1634,72 @@ static void SPUAL_DeviceMutexInit(void)
 	}
 }
 
-/** @brief Enumerate the output devices and open the default one with a 44.1 kHz context, without making it current.
- * @param out_ctx Receives the context, or NULL on failure.
- * @param why Receives a failure description, or NULL on success.
- * @return The device, or NULL on failure (nothing left open). */
+/** @brief Whether a device name is OpenAL Soft's null device, which plays nothing.
+ *
+ * Newer versions put "OpenAL Soft on " before the names they list.
+ * @param name A name from ALC_ALL_DEVICES_SPECIFIER, or NULL.
+ * @return true for the null device. */
+static bool SPUAL_IsNullDevice(const char* name)
+{
+	static const char prefix[] = "OpenAL Soft on ";
+	if (!name)
+		return false;
+	if (strncmp(name, prefix, sizeof(prefix) - 1) == 0)
+		name += sizeof(prefix) - 1;
+	return strcmp(name, "No Output") == 0;
+}
+
+/** @brief Log the output devices OpenAL lists and report whether the null device is the only one.
+ *
+ * ALC_DEVICE_SPECIFIER names the implementation, not its outputs, so it is
+ * read only where ALC_ENUMERATE_ALL_EXT is missing. An empty list says
+ * nothing about the default device, which may open all the same.
+ * @return true when the list names the null device and no other. */
+static bool SPUAL_OnlyNullDevice(void)
+{
+	const bool all = alcIsExtensionPresent(NULL, "ALC_ENUMERATE_ALL_EXT") == ALC_TRUE;
+	bool null_device = false, other = false;
+	const char* name = alcGetString(NULL, all ? ALC_ALL_DEVICES_SPECIFIER : ALC_DEVICE_SPECIFIER);
+	for (; name && *name; name += strlen(name) + 1)
+	{
+		if (SPUAL_IsNullDevice(name))
+		{
+			null_device = true;
+			continue;
+		}
+		eprintinfo("found sound device: %s\n", name);
+		other = true;
+	}
+	return null_device && !other;
+}
+
+/** @brief Open the default output device with a 44.1 kHz context, without making it current; the null device is never run.
+ *
+ * The null device's mixer paces itself on the wall clock: when the clock is
+ * set back to before the mixer's start, the mixer does not leave its loop
+ * and closing the device never returns. The mixer starts with the first
+ * context, so a null device the default open yields although it was not the
+ * only one listed is closed before it has one.
+ * @param out_ctx Receives the context, or NULL without a device.
+ * @param why Receives a failure description, or NULL on success and when there is no sound device.
+ * @return The device, or NULL (nothing left open). */
 static ALCdevice* SPUAL_OpenDefault(ALCcontext** out_ctx, const char** why)
 {
 	*out_ctx = NULL;
 	*why = NULL;
-	int numDevices = 0;
-	const char* devStrptr = alcGetString(NULL, ALC_DEVICE_SPECIFIER);
-	while (devStrptr && *devStrptr)
-	{
-		eprintinfo("found sound device: %s\n", devStrptr);
-		devStrptr += strlen(devStrptr) + 1;
-		numDevices++;
-	}
-	if (numDevices == 0)
-	{
-		*why = "no sound device";
+	if (SPUAL_OnlyNullDevice())
 		return NULL;
-	}
 
 	ALCdevice* dev = alcOpenDevice(NULL);
 	if (!dev)
 	{
 		*why = getALCErrorString(alcGetError(NULL));
+		return NULL;
+	}
+	if (alcIsExtensionPresent(dev, "ALC_ENUMERATE_ALL_EXT") == ALC_TRUE &&
+	    SPUAL_IsNullDevice(alcGetString(dev, ALC_ALL_DEVICES_SPECIFIER)))
+	{
+		alcCloseDevice(dev);
 		return NULL;
 	}
 
@@ -1713,7 +1753,14 @@ static int SDLCALL SPUAL_DeviceOpenThread(void* arg)
 	if (!dev)
 	{
 		s_alState.store(SPUAL_DEV_FAILED, std::memory_order_release);
-		eprinterr("audio device open: FAILED after %.1f ms: %s\n", ms, why);
+		if (why)
+		{
+			eprinterr("audio device open: FAILED after %.1f ms: %s\n", ms, why);
+		}
+		else
+		{
+			eprintinfo("audio device open: no sound device after %.1f ms; output stays off\n", ms);
+		}
 		SDL_UnlockMutex(s_alMx);
 		return 0;
 	}
@@ -1732,8 +1779,9 @@ static int SDLCALL SPUAL_DeviceOpenThread(void* arg)
 
 /** @brief Start opening the OpenAL output device on a host thread unless an open is running, done or failed; returns at once.
  *
- * Output starts when the open completes; until then, and for good when it
- * fails, the SPU renders and the device feed discards its frames. */
+ * Output starts when the open completes; until then, and until the next
+ * shutdown when it fails or finds no sound device, the SPU renders and the
+ * device feed discards its frames. */
 extern "C" void PsyX_SPUAL_OpenDeviceAsync(void)
 {
 	SPUAL_DeviceMutexInit();
