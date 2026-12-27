@@ -516,6 +516,8 @@ void PsyX_Pad_InternalPadUpdates()
 }
 
 
+// A button's state or an axis' value in SDL's axis range, -32768 to 32767. An
+// inverted -32768 has no negation in that range and reads as 32767.
 int GetControllerButtonState(SDL_Gamepad* cont, int buttonOrAxis)
 {
 	if (buttonOrAxis & CONTROLLER_MAP_FLAG_AXIS)
@@ -523,7 +525,7 @@ int GetControllerButtonState(SDL_Gamepad* cont, int buttonOrAxis)
 		int value = SDL_GetGamepadAxis(cont, (SDL_GamepadAxis)(buttonOrAxis & ~(CONTROLLER_MAP_FLAG_AXIS | CONTROLLER_MAP_FLAG_INVERSE)));
 
 		if (abs(value) > 500 && (buttonOrAxis & CONTROLLER_MAP_FLAG_INVERSE))
-			value *= -1;
+			value = value == SDL_JOYSTICK_AXIS_MIN ? SDL_JOYSTICK_AXIS_MAX : -value;
 
 		return value;
 	}
