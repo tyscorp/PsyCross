@@ -2578,6 +2578,10 @@ static int decodeSound(u_char* iData, int soundSize, short* oData, int* loopStar
 			sp = iData[i];
 			flag = iData[i+1];
 			i += 2;
+
+			// the repeat address is the block's own, so the loop begins at its first sample
+			if (flag & LoopStart)
+				loopStrt = k;
 		}
 
 		sd = (int)iData[i] & 0xF;
@@ -2591,12 +2595,6 @@ static int decodeSound(u_char* iData, int soundSize, short* oData, int* loopStar
 
 		if (breakOn == -1)
 		{
-			// flags parsed
-			if (flag & LoopStart)
-			{
-				loopStrt = k + 26; // FIXME: is that correct?
-			}
-
 			if (flag & LoopEnd)
 			{
 				loopEnd = k + 26;
