@@ -31,6 +31,18 @@ int  PsyX_XA_IsActive(void);
  * past the image's last sector reads up to that sector and no further. */
 void PsyX_XA_PumpTo(int end_lba, long long head_f, int frames_per_lba);
 
+/* Bracket a host speculation: `on` nonzero before its first pump; `on` zero
+ * after PsyX_SPUAL_Speculate(0, commit), with the same `commit`. The CD input
+ * takes back what a discarded speculation read from it, not what was pushed.
+ * A push behind frames still waiting is in its place all the same; one made
+ * after the input ran dry would play as early as the input had been dry.
+ * After such a push the discard returns the input and the decode to what
+ * they were at the beginning. Called on the thread that pumps and renders. */
+void PsyX_XA_Speculate(int on, int commit);
+
+/* Discarded speculations whose pushes were taken back. */
+unsigned long long PsyX_XA_SpeculationsTakenBack(void);
+
 /* Engagement counters: sectors decoded, silence frames placed ahead of a
  * sector, frames dropped as already passed by the render, frames the CD
  * input refused (full), decode restarts. Any pointer may be NULL. */

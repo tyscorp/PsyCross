@@ -29,6 +29,9 @@
 #include <string.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <vector>
+
 /* PsyCross internals. LIBCD.C is built as C++ (psyq surface), so
  * vfread/vfseek/vftell have C++ linkage — declare them in the global
  * namespace, not extern "C", so the mangled names match. */
@@ -71,22 +74,35 @@ constexpr int kSectorFramesMax = 4032 * 2 * 7 / 6 + 16;
 const int kFilterK0[5] = { 0,   60,  115,  98, 122 };
 const int kFilterK1[5] = { 0,    0,  -52, -55, -60 };
 
-struct XAState {
-    bool     initialized = false;
-    bool     active      = false;
-
+/* Where the decode stands: what the next sector is, where its frames go,
+ * and the filters' history. */
+struct XAPlace {
     int      playhead    = 0;     /* absolute LBA of the next sector read */
-    int      start_lba   = 0;     /* the stream's first LBA */
     /* The head position (in frames) at which the frames pushed so far end;
      * valid once a push was made. */
     long long out_end_f  = 0;
     bool     out_valid   = false;
-    int      filter_file = -1;
-    int      filter_chan = -1;
 
     /* ADPCM history per stereo channel (left=0, right=1). */
     int32_t  hist1[2] = { 0, 0 };
     int32_t  hist2[2] = { 0, 0 };
+
+    /* 37800 -> 44100 zigzag resampler. The ring holds the last 32 input
+     * samples per channel and persists across sectors, the stream being
+     * continuous; sixstep counts down the six inputs that produce seven
+     * outputs. */
+    int16_t  zz_ring[2][32] = {};
+    int      zz_pos     = 0;
+    int      zz_sixstep = 6;
+};
+
+struct XAState : XAPlace {
+    bool     initialized = false;
+    bool     active      = false;
+
+    int      start_lba   = 0;     /* the stream's first LBA */
+    int      filter_file = -1;
+    int      filter_chan = -1;
 
     /* Most recent codinginfo sample rate / channel count, used for
      * the current sector's queued buffer. */
@@ -97,14 +113,6 @@ struct XAState {
     float    gain         = 1.0f;
     float    forced_gain  = -1.0f;   /* >=0 → overrides `gain` */
 
-    /* 37800 -> 44100 zigzag resampler. The ring holds the last 32 input
-     * samples per channel and persists across sectors, the stream being
-     * continuous; sixstep counts down the six inputs that produce seven
-     * outputs. */
-    int16_t  zz_ring[2][32] = {};
-    int      zz_pos     = 0;
-    int      zz_sixstep = 6;
-
     /* Engagement counters: sectors decoded, silence frames inserted ahead
      * of a sector, frames dropped as already passed, frames the input
      * refused, decode restarts. */
@@ -114,6 +122,23 @@ struct XAState {
     unsigned long long n_image_end = 0;
     int      max_read_lba = -1;
 } g_xa;
+
+/* The frames last pushed, as many as the CD input holds: whatever waits in
+ * it can be pushed again. `total` counts every frame pushed. */
+struct XASent {
+    std::vector<int16_t> ring;
+    unsigned long long   total = 0;
+} g_sent;
+
+/* A host speculation over the running stream (PsyX_XA_Speculate). */
+struct XASpeculation {
+    bool     open      = false;
+    bool     misplaced = false;   /* a push went to an input that had run dry in it */
+    int      waiting   = 0;       /* frames in the CD input when it began */
+    XAPlace  was;                 /* the decode's place then, */
+    unsigned long long sent = 0;  /* and the frames pushed until then */
+    unsigned long long n_taken_back = 0;
+} g_spec;
 
 inline int16_t clamp16(int32_t v) {
     if (v >  32767) return  32767;
@@ -344,6 +369,7 @@ extern "C" void PsyX_XA_Init(void)
 {
     if (g_xa.initialized) return;
     PsyX_XA_ApplyGain();
+    g_sent.ring.assign((size_t)(PsyX_SPUAL_CDInputSpace() + PsyX_SPUAL_CDInputPending()) * 2, 0);
     g_xa.initialized = true;
 }
 
@@ -374,8 +400,64 @@ extern "C" void PsyX_XA_Stop(void)
 {
     if (!g_xa.initialized) return;
     g_xa.active = false;
+    g_spec.open = false;
     PsyX_SPUAL_CDInputClear();
 }
+
+/** @brief Push frames to the CD input and note them in g_sent.
+ *
+ * @param pcm Interleaved frames.
+ * @param frames Frame count.
+ * @param channels 1 or 2.
+ * @return The frames the input took. */
+static int PsyX_XA_Send(const int16_t* pcm, int frames, int channels)
+{
+    if (g_spec.open && PsyX_SPUAL_CDInputPending() == 0) g_spec.misplaced = true;
+    const int got = PsyX_SPUAL_CDInputPush(pcm, frames, channels);
+    const size_t size = g_sent.ring.size() / 2;
+    for (int i = 0; i < got; i++)
+    {
+        int16_t* to = &g_sent.ring[(size_t)(g_sent.total++ % size) * 2];
+        to[0] = pcm[i * channels];
+        to[1] = pcm[i * channels + channels - 1];
+    }
+    return got;
+}
+
+/** @brief Return the CD input and the decode to where the speculation began: the frames that waited then, and the place behind them. */
+static void PsyX_XA_TakeBack(void)
+{
+    const size_t size = g_sent.ring.size() / 2;
+    PsyX_SPUAL_CDInputClear();
+    for (int left = g_spec.waiting; left > 0;)
+    {
+        const size_t from = (size_t)((g_spec.sent - (unsigned long long)left) % size);
+        const int    n    = (int)std::min((size_t)left, size - from);
+        PsyX_SPUAL_CDInputPush(&g_sent.ring[from * 2], n, 2);
+        left -= n;
+    }
+    g_sent.total = g_spec.sent;
+    static_cast<XAPlace&>(g_xa) = g_spec.was;
+    g_spec.n_taken_back++;
+}
+
+extern "C" void PsyX_XA_Speculate(int on, int commit)
+{
+    if (!on)
+    {
+        if (g_spec.open && g_spec.misplaced && !commit) PsyX_XA_TakeBack();
+        g_spec.open = false;
+        return;
+    }
+    g_spec.open = g_xa.active;
+    if (!g_spec.open) return;
+    g_spec.misplaced = false;
+    g_spec.waiting   = PsyX_SPUAL_CDInputPending();
+    g_spec.was       = g_xa;
+    g_spec.sent      = g_sent.total;
+}
+
+extern "C" unsigned long long PsyX_XA_SpeculationsTakenBack(void) { return g_spec.n_taken_back; }
 
 extern "C" int PsyX_XA_IsActive(void) { return g_xa.active ? 1 : 0; }
 extern "C" int PsyX_XA_GetCurrentSector(void) { return g_xa.active ? g_xa.playhead : 0; }
@@ -414,7 +496,7 @@ static void PsyX_XA_PushSilence(long long frames)
     while (frames > 0)
     {
         const int n = frames > 1024 ? 1024 : (int)frames;
-        const int got = PsyX_SPUAL_CDInputPush(zeros, n, 2);
+        const int got = PsyX_XA_Send(zeros, n, 2);
         g_xa.n_silence += (unsigned long long)got;
         if (got < n) { g_xa.n_refused += (unsigned long long)(frames - got); return; }
         frames -= n;
@@ -438,7 +520,7 @@ static void PsyX_XA_Place(const int16_t* pcm, int frames, int channels, long lon
         skip = -at >= frames ? frames : (int)-at;
     g_xa.n_late += (unsigned long long)skip;
     const int n = frames - skip;
-    const int got = n > 0 ? PsyX_SPUAL_CDInputPush(pcm + skip * channels, n, channels) : 0;
+    const int got = n > 0 ? PsyX_XA_Send(pcm + skip * channels, n, channels) : 0;
     g_xa.n_refused += (unsigned long long)(n - got);
     g_xa.out_end_f = head_f + PsyX_SPUAL_CDInputPending();
     g_xa.out_valid = true;
