@@ -215,7 +215,7 @@ void PsyX_Pad_Debug_ListControllers()
 		}
 	}
 	else
-		eprintwarn("No SDL gamepads found!\n");
+		eprintinfo("No SDL gamepads found!\n");
 
 	if (numHaptics && haptics)
 	{
@@ -227,7 +227,7 @@ void PsyX_Pad_Debug_ListControllers()
 		}
 	}
 	else
-		eprintwarn("No SDL haptics found!\n");
+		eprintinfo("No SDL haptics found!\n");
 
 	SDL_free(gamepads);
 	SDL_free(haptics);
